@@ -10,7 +10,7 @@ build/
 *.bin
 *.elf
 *.map
-
+*.FCBak
 # OS & Editor
 .DS_Store
 Thumbs.db

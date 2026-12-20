@@ -9,9 +9,9 @@
 ![EEZ Studio](https://img.shields.io/badge/EEZ%20Studio-%230072C6.svg?style=for-the-badge&logo=windows-terminal&logoColor=white)
 ![LVGL](https://img.shields.io/badge/LVGL-%23E60012.svg?style=for-the-badge&logo=lvgl&logoColor=white)
 
-**CZ:** Open-source moderní DIY náhrada za panel Asus ROG Front Base. Dotykový telemetrický panel do dvojité 5.25" pozice PC skříně postavený na desce Waveshare ESP32-S3-Touch-LCD-4.3 (LVGL 8.4) a multiplatformním C# (.NET 8) agentovi pro Windows 11 a Linux.
+**CZ:** Open-source moderní DIY náhrada za panel Asus ROG Front Base. Dotykový telemetrický panel do dvojité 5.25" pozice PC skříně postavený na desce Waveshare ESP32-S3-Touch-LCD-4.3 (LVGL 8.4) a multiplatformním C# (.NET 10) agentovi pro Windows 11 a Linux.
 
-**EN:** Open-source modern DIY replacement for the Asus ROG Front Base panel. A dual 5.25" bay touchscreen telemetry panel powered by Waveshare ESP32-S3-Touch-LCD-4.3 (LVGL 8.4) and a cross-platform C# (.NET 8) background agent for Windows 11 and Linux.
+**EN:** Open-source modern DIY replacement for the Asus ROG Front Base panel. A dual 5.25" bay touchscreen telemetry panel powered by Waveshare ESP32-S3-Touch-LCD-4.3 (LVGL 8.4) and a cross-platform C# (.NET 10) background agent for Windows 11 and Linux.
 
 **Compatible with:**
 
@@ -22,7 +22,7 @@
 
 ## Struktura projektu / Project Structure
 - `firmware/` – ESP32-S3 Arduino C++ firmware & LVGL 8.4.0 UI
-- `pc-client/` – Multiplatformní C# (.NET 8) služba na pozadí / Cross-platform background agent
+- `pc-client/` – Multiplatformní C# (.NET 10) služba na pozadí / Cross-platform background agent
 - `ui-design/` – Projekt pro EEZ Studio / EEZ Studio project
 - `3D model/` – 3D model šasi (2x 5.25" bay) / 3D enclosure model (2x 5.25" bay)
 - `docs/` – Dokumentace a specifikace protokolu / Documentation and protocol spec
