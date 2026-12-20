@@ -1,14 +1,22 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Text.RegularExpressions;
 using OpenFrontBase.Agent.Models;
 
 namespace OpenFrontBase.Agent.Hardware;
 
 /// <summary>
-/// CZ: Čtení senzorů na Linuxu přes /proc, /sys/class/hwmon, RAPL, nvidia-smi a sysfs.
-/// EN: Linux sensor reader using /proc, /sys/class/hwmon, RAPL, nvidia-smi, and sysfs.
+/// CZ: Čtení senzorů na Linuxu přes /proc, /sys/class/hwmon, RAPL, nvidia-smi, amdgpu a nouveau sysfs.
+/// EN: Linux sensor reader using /proc, /sys/class/hwmon, RAPL, nvidia-smi, amdgpu, and nouveau sysfs.
 /// </summary>
 public class LinuxHardwareReader : IHardwareReader {
+    private enum GpuBackend {
+        Unknown,
+        NvidiaSmi, // Moderní NVIDIA s proprietárním ovladačem / Modern NVIDIA with proprietary driver
+        AmdSysfs,  // Moderní AMD s ovladačem amdgpu / Modern AMD with amdgpu driver
+        Nouveau    // Starší NVIDIA s open-source ovladačem nouveau / Legacy NVIDIA with nouveau driver
+    }
+
     private const int BaseSystemPowerWatts = 35;
 
     private ulong _prevCpuIdle;
@@ -27,6 +35,8 @@ public class LinuxHardwareReader : IHardwareReader {
     private string? _cpuFanFile;
     private readonly string? _cpuEnergyFile;
     private readonly string? _diskTempFile;
+    private readonly GpuBackend _gpuBackend;
+    private readonly int _nouveauVramTotalMb;
     private readonly SpecsMessage _cachedSpecs;
 
     public LinuxHardwareReader() {
@@ -34,6 +44,8 @@ public class LinuxHardwareReader : IHardwareReader {
         _cpuFanFile = FindCpuFanFile();
         _cpuEnergyFile = FindCpuRaplFile();
         _diskTempFile = FindNvmeTempFile();
+        _gpuBackend = DetectGpuBackend();
+        _nouveauVramTotalMb = _gpuBackend == GpuBackend.Nouveau ? TryReadNouveauVramTotalMb() : 0;
         _cachedSpecs = ReadStaticSpecsInternal();
 
         ReadCpuLoad();
@@ -464,6 +476,7 @@ public class LinuxHardwareReader : IHardwareReader {
     }
 
     private static (string Vendor, string Name) DetectLinuxGpuIdentity() {
+        // 1. Nejdříve zkusíme moderní NVIDIA kartu přes proprietární ovladač (nvidia-smi)
         string? nvidiaName = ReadNvidiaGpuName();
         if (!string.IsNullOrEmpty(nvidiaName)) {
             if (!nvidiaName.StartsWith("NVIDIA", StringComparison.OrdinalIgnoreCase)) {
@@ -474,19 +487,45 @@ public class LinuxHardwareReader : IHardwareReader {
 
         const string drmPath = "/sys/class/drm";
         if (Directory.Exists(drmPath)) {
+            bool hasNouveauNvidia = false;
+            bool hasIntel = false;
+
             foreach (string cardDir in Directory.GetDirectories(drmPath, "card*")) {
+                string cardName = Path.GetFileName(cardDir);
+                if (cardName.Contains('-')) {
+                    continue;
+                }
+
                 string vendorFile = Path.Combine(cardDir, "device", "vendor");
                 if (!File.Exists(vendorFile)) {
                     continue;
                 }
 
                 string vendorHex = File.ReadAllText(vendorFile).Trim().ToLowerInvariant();
+                // 2. Moderní AMD GPU (amdgpu)
                 if (vendorHex == "0x1002") {
                     return ("AMD", TryReadPciGpuName("AMD") ?? "AMD Radeon Graphics");
                 }
-                else if (vendorHex == "0x8086") {
-                    return ("Intel", TryReadPciGpuName("Intel") ?? "Intel Integrated Graphics");
+                else if (vendorHex == "0x10de") {
+                    hasNouveauNvidia = true;
                 }
+                else if (vendorHex == "0x8086") {
+                    hasIntel = true;
+                }
+            }
+
+            // 3. Fallback pro starší NVIDIA GPU na open-source ovladači nouveau
+            if (hasNouveauNvidia) {
+                string? pciName = TryReadPciGpuName("NVIDIA");
+                if (!string.IsNullOrEmpty(pciName) && !pciName.StartsWith("NVIDIA", StringComparison.OrdinalIgnoreCase)) {
+                    pciName = "NVIDIA " + pciName;
+                }
+                return ("NVIDIA", pciName ?? "NVIDIA Graphics (nouveau)");
+            }
+
+            // 4. Integrovaná / dedikovaná Intel GPU
+            if (hasIntel) {
+                return ("Intel", TryReadPciGpuName("Intel") ?? "Intel Integrated Graphics");
             }
         }
         return ("Unknown", "Generic Linux GPU");
@@ -514,10 +553,17 @@ public class LinuxHardwareReader : IHardwareReader {
                     line.Contains(vendorFilter, StringComparison.OrdinalIgnoreCase)) {
                     int colonIdx = line.IndexOf(": ", StringComparison.Ordinal);
                     if (colonIdx > 0) {
-                        int secondColon = line.IndexOf(": ", colonIdx + 2, StringComparison.Ordinal);
-                        if (secondColon > 0) {
-                            return line[(secondColon + 2)..].Trim();
+                        string raw = line[(colonIdx + 2)..].Trim();
+                        // Pokud je v názvu model v hranatých závorkách (např. "NVIDIA Corporation GF116 [GeForce GT 545] (rev a1)"),
+                        // vytáhneme poslední pár závorek pro čistý název na displeji.
+                        int lastOpen = raw.LastIndexOf('[');
+                        int lastClose = lastOpen >= 0 ? raw.IndexOf(']', lastOpen + 1) : -1;
+                        if (lastOpen >= 0 && lastClose > lastOpen + 1) {
+                            return raw[(lastOpen + 1)..lastClose].Trim();
                         }
+
+                        int revIdx = raw.IndexOf(" (rev ", StringComparison.OrdinalIgnoreCase);
+                        return revIdx > 0 ? raw[..revIdx].Trim() : raw;
                     }
                 }
             }
@@ -644,13 +690,34 @@ public class LinuxHardwareReader : IHardwareReader {
         return $"{totalRamGb} GB System RAM";
     }
 
-    private static GpuStats ReadGpuStats() {
-        var nvidia = TryReadNvidiaGpu();
-        if (nvidia != null) {
-            return nvidia;
+    /// <summary>
+    /// CZ: Zjistí dostupný GPU backend — nejdříve moderní GPU (nvidia-smi / amdgpu), až poté starší GPU (nouveau).
+    /// EN: Detects available GPU backend — modern GPUs first (nvidia-smi / amdgpu), then legacy GPUs (nouveau).
+    /// </summary>
+    private static GpuBackend DetectGpuBackend() {
+        // 1. Nová / moderní GPU: proprietární NVIDIA (nvidia-smi) nebo AMD (amdgpu)
+        if (TryReadNvidiaGpu() != null) {
+            return GpuBackend.NvidiaSmi;
+        }
+        if (TryReadAmdGpu() != null) {
+            return GpuBackend.AmdSysfs;
         }
 
-        return TryReadAmdGpu() ?? new GpuStats();
+        // 2. Stará / legacy GPU: open-source ovladač nouveau
+        if (TryReadNouveauGpu(0) != null) {
+            return GpuBackend.Nouveau;
+        }
+
+        return GpuBackend.Unknown;
+    }
+
+    private GpuStats ReadGpuStats() {
+        return _gpuBackend switch {
+            GpuBackend.NvidiaSmi => TryReadNvidiaGpu() ?? TryReadAmdGpu() ?? TryReadNouveauGpu(_nouveauVramTotalMb) ?? new GpuStats(),
+            GpuBackend.AmdSysfs => TryReadAmdGpu() ?? TryReadNouveauGpu(_nouveauVramTotalMb) ?? new GpuStats(),
+            GpuBackend.Nouveau => TryReadNouveauGpu(_nouveauVramTotalMb) ?? new GpuStats(),
+            _ => TryReadNvidiaGpu() ?? TryReadAmdGpu() ?? TryReadNouveauGpu(_nouveauVramTotalMb) ?? new GpuStats()
+        };
     }
 
     private static string? ReadNvidiaGpuName() {
@@ -822,6 +889,182 @@ public class LinuxHardwareReader : IHardwareReader {
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// CZ: Fallback pro starší NVIDIA GPU používající open-source ovladač nouveau (hwmon + volitelně debugfs pstate).
+    /// EN: Fallback for legacy NVIDIA GPUs using the open-source nouveau driver (hwmon + optional debugfs pstate).
+    /// </summary>
+    private static GpuStats? TryReadNouveauGpu(int cachedVramTotalMb) {
+        const string drmPath = "/sys/class/drm";
+        if (!Directory.Exists(drmPath)) {
+            return null;
+        }
+
+        foreach (string cardDir in Directory.GetDirectories(drmPath, "card*")) {
+            string cardName = Path.GetFileName(cardDir);
+            if (cardName.Contains('-')) {
+                continue;
+            }
+
+            if (!IsNouveauCard(cardDir)) {
+                continue;
+            }
+
+            try {
+                int temp = 0;
+                int powerWatts = 0;
+                int fanPct = 0;
+                int fanRpm = 0;
+
+                string hwmonDir = Path.Combine(cardDir, "device", "hwmon");
+                if (Directory.Exists(hwmonDir)) {
+                    string? firstHwmon = Directory.GetDirectories(hwmonDir).FirstOrDefault();
+                    if (firstHwmon != null) {
+                        temp = ReadSensorMilliValue(Path.Combine(firstHwmon, "temp1_input"));
+
+                        string powerAvgFile = Path.Combine(firstHwmon, "power1_average");
+                        string powerInputFile = Path.Combine(firstHwmon, "power1_input");
+                        string? powerFile = File.Exists(powerAvgFile) ? powerAvgFile : (File.Exists(powerInputFile) ? powerInputFile : null);
+                        if (powerFile != null && long.TryParse(File.ReadAllText(powerFile).Trim(), out long uW)) {
+                            powerWatts = (int)Math.Round(uW / 1_000_000.0);
+                        }
+
+                        string pwmFile = Path.Combine(firstHwmon, "pwm1");
+                        if (File.Exists(pwmFile) && int.TryParse(File.ReadAllText(pwmFile).Trim(), out int pwm)) {
+                            double pwmMax = 255.0;
+                            string pwmMaxFile = Path.Combine(firstHwmon, "pwm1_max");
+                            if (File.Exists(pwmMaxFile) && int.TryParse(File.ReadAllText(pwmMaxFile).Trim(), out int maxVal) && maxVal > 0) {
+                                pwmMax = maxVal;
+                            }
+                            fanPct = Math.Clamp((int)Math.Round(pwm / pwmMax * 100.0), 0, 100);
+                        }
+
+                        string fanInputFile = Path.Combine(firstHwmon, "fan1_input");
+                        if (File.Exists(fanInputFile) && int.TryParse(File.ReadAllText(fanInputFile).Trim(), out int rpm)) {
+                            fanRpm = rpm;
+                        }
+                    }
+                }
+
+                int freqMhz = TryReadNouveauCoreClockMhz(cardName);
+
+                return new GpuStats {
+                    Load = 0, // nouveau v sysfs nevystavuje procentuální vytížení GPU
+                    Temp = temp,
+                    Freq = freqMhz,
+                    FanPercent = fanPct,
+                    FanRpm = fanRpm,
+                    PowerWatts = powerWatts,
+                    VramUsedMb = 0, // nouveau v sysfs nevystavuje aktuálně obsazenou VRAM
+                    VramTotalMb = cachedVramTotalMb
+                };
+            }
+            catch {
+                // Ignorujeme chybu čtení nouveau karty
+            }
+        }
+        return null;
+    }
+
+    private static bool IsNouveauCard(string cardDir) {
+        try {
+            string vendorFile = Path.Combine(cardDir, "device", "vendor");
+            if (!File.Exists(vendorFile)) {
+                return false;
+            }
+
+            string vendorHex = File.ReadAllText(vendorFile).Trim().ToLowerInvariant();
+            if (vendorHex != "0x10de") {
+                return false;
+            }
+
+            string driverLink = Path.Combine(cardDir, "device", "driver");
+            if (Directory.Exists(driverLink)) {
+                FileSystemInfo? resolved = Directory.ResolveLinkTarget(driverLink, returnFinalTarget: true);
+                string driverName = Path.GetFileName(resolved?.FullName ?? driverLink);
+                if (driverName.Equals("nouveau", StringComparison.OrdinalIgnoreCase)) {
+                    return true;
+                }
+            }
+
+            string hwmonDir = Path.Combine(cardDir, "device", "hwmon");
+            if (Directory.Exists(hwmonDir)) {
+                foreach (string hDir in Directory.GetDirectories(hwmonDir)) {
+                    string nameFile = Path.Combine(hDir, "name");
+                    if (File.Exists(nameFile) && File.ReadAllText(nameFile).Trim().Equals("nouveau", StringComparison.OrdinalIgnoreCase)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch {
+            // Ignorujeme chybu přístupu k sysfs
+        }
+        return false;
+    }
+
+    private static int TryReadNouveauCoreClockMhz(string cardName) {
+        try {
+            if (!cardName.StartsWith("card", StringComparison.Ordinal)) {
+                return 0;
+            }
+
+            string cardIndex = cardName["card".Length..];
+            string pstateFile = $"/sys/kernel/debug/dri/{cardIndex}/pstate";
+            if (!File.Exists(pstateFile)) {
+                return 0;
+            }
+
+            string? activeLine = null;
+            foreach (string line in File.ReadLines(pstateFile)) {
+                if (line.Contains('*')) {
+                    activeLine = line;
+                    break;
+                }
+            }
+
+            if (activeLine != null) {
+                var match = Regex.Match(activeLine, @"core\s+(\d+)\s*MHz", RegexOptions.IgnoreCase);
+                if (match.Success && int.TryParse(match.Groups[1].Value, out int mhz)) {
+                    return mhz;
+                }
+            }
+        }
+        catch {
+            // /sys/kernel/debug vyžaduje root práva — bez nich vracíme 0
+        }
+        return 0;
+    }
+
+    private static int TryReadNouveauVramTotalMb() {
+        try {
+            var psi = new ProcessStartInfo("glxinfo", "-B") {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null) {
+                return 0;
+            }
+
+            string output = proc.StandardOutput.ReadToEnd();
+            proc.WaitForExit(1000);
+            if (proc.ExitCode != 0) {
+                return 0;
+            }
+
+            var match = Regex.Match(output, @"Video memory:\s*(\d+)\s*MB", RegexOptions.IgnoreCase);
+            if (match.Success && int.TryParse(match.Groups[1].Value, out int mb)) {
+                return mb;
+            }
+        }
+        catch {
+            // glxinfo není dostupné nebo neběží X11/Wayland session
+        }
+        return 0;
     }
 
     private NetStats ReadNetworkSpeed() {
