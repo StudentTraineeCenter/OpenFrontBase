@@ -24,7 +24,7 @@
 - `firmware/` – ESP32-S3 Arduino C++ firmware & LVGL 8.4.0 UI
 - `pc-client/` – Multiplatformní C# (.NET 8) služba na pozadí / Cross-platform background agent
 - `ui-design/` – Projekt pro EEZ Studio / EEZ Studio project
-- `STL/` – 3D modely šasi (2x 5.25" bay) a schémata / 3D enclosure models and schematics
+- `3D model/` – 3D model šasi (2x 5.25" bay) / 3D enclosure model (2x 5.25" bay)
 - `docs/` – Dokumentace a specifikace protokolu / Documentation and protocol spec
 - `hermes_plugin` - Plugin pro Hermes Agent / Hermes Agent plugin
 
