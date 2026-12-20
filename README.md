@@ -26,7 +26,14 @@
 - `ui-design/` – Projekt pro EEZ Studio / EEZ Studio project
 - `3D model/` – 3D model šasi (2x 5.25" bay) / 3D enclosure model (2x 5.25" bay)
 - `docs/` – Dokumentace a specifikace protokolu / Documentation and protocol spec
-- `hermes_plugin` - Plugin pro Hermes Agent / Hermes Agent plugin
+- `hermes_plugin/` – Plugin pro Hermes Agent / Hermes Agent plugin
+
+## Dokumentace a návody / Documentation & Guides
+- **[Softwarový návod / Software Setup](docs/software/README.md)** – Nahrání firmwaru ESP32-S3, instalace C# (.NET 10) agenta pro Linux & Windows 11 a autostart / Flashing ESP32-S3 firmware, C# (.NET 10) agent setup for Linux & Windows 11, and autostart
+- **[Elektronika a IO expander / Electronics & IO Expander](docs/electronics/README.md)** – Schéma zapojení, BOM a piny (AW9523B, tlačítka, enkodér KY-040) / Wiring diagram, BOM, and pinout (AW9523B, buttons, KY-040 encoder)
+- **[Ovládání panelu / Panel Controls](docs/controls/README.md)** – Navigace dotykem, fyzickými tlačítky a rotačním enkodérem / Touch, physical button, and rotary encoder navigation
+- **[CPU ventilátor na Linuxu / Linux CPU Fan Setup](docs/fan_setup/README.md)** – Zprovoznění senzorů Super I/O (`it87` / `nct6775`) / Enabling Super I/O fan monitoring (`it87` / `nct6775`)
+- **[Hermes Agent Plugin](hermes_plugin/README.md)** – Integrace živého stavu AI agenta a lokálního LLM / Live AI agent & local LLM status integration
 
 ## Licence / License
 - **OpenFrontBase:** [MIT License](LICENSE)

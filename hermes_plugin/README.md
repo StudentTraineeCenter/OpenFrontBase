@@ -4,7 +4,6 @@
 
 ---
 
-<a name="english"></a>
 ## English
 
 This plugin integrates **Hermes Agent** (by [Nous Research](https://hermes-agent.nousresearch.com)) with the **OpenFrontBase** dual 5.25" PC telemetry hardware panel.
@@ -57,7 +56,6 @@ Copy-Item hermes_plugin\* "$HOME\.hermes\plugins\openfront\"
 
 ---
 
-<a name="čeština"></a>
 ## Čeština
 
 Tento plugin integruje **Hermes Agent** (od [Nous Research](https://hermes-agent.nousresearch.com)) s hardwarovým telemetrickým panelem **OpenFrontBase** do dvou 5,25" pozic PC skříně.
