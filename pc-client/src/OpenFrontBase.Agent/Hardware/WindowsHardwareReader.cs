@@ -31,18 +31,59 @@ public class WindowsHardwareReader : IHardwareReader {
         _computer.Open();
     }
 
+    private static bool IsDedicatedAmdGpu(string name) {
+        if (string.IsNullOrWhiteSpace(name)) {
+            return false;
+        }
+
+        // Typické názvy integrovaných AMD APU grafik (Ryzen 5600H, 680M, 780M, Vega 7/8 apod.)
+        if (name.Contains("Cezanne", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Renoir", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Lucienne", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Barcelo", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Rembrandt", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Phoenix", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Picasso", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("Raven", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("610M", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("660M", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("680M", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("740M", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("760M", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("780M", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("880M", StringComparison.OrdinalIgnoreCase) ||
+            name.Contains("890M", StringComparison.OrdinalIgnoreCase)) {
+            return false;
+        }
+
+        // Dedikované AMD řady (RX, Pro, R9/R7/HD, Fury, VII, Vega 56/64, FirePro, Instinct)
+        return name.Contains("RX ", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("R9 ", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("R7 ", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("HD ", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("Fury", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("Vega 56", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("Vega 64", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("Frontier", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("FirePro", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("Instinct", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("Radeon VII", StringComparison.OrdinalIgnoreCase) ||
+               name.Contains("Radeon Pro", StringComparison.OrdinalIgnoreCase);
+    }
+
     private static int GetGpuPriority(IHardware hw) {
         if (hw.HardwareType == HardwareType.GpuNvidia) {
-            return 3; // Dedikovaná NVIDIA
+            return 4; // Dedikovaná NVIDIA má vždy nejvyšší prioritu před iGPU
         }
         if (hw.HardwareType == HardwareType.GpuAmd) {
-            bool isIntegratedAmd = hw.Name.Equals("AMD Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) ||
-                                   hw.Name.Equals("AMD Radeon Graphics", StringComparison.OrdinalIgnoreCase);
-            return isIntegratedAmd ? 1 : 3;
+            return IsDedicatedAmdGpu(hw.Name) ? 3 : 1;
         }
         if (hw.HardwareType == HardwareType.GpuIntel) {
-            bool isDedicatedArc = hw.Name.Contains("Arc", StringComparison.OrdinalIgnoreCase);
-            return isDedicatedArc ? 3 : 1; // Dedikovaná Intel Arc vs. integrovaná HD/UHD/Iris
+            // Dedikované Intel Arc (A380/A750/A770/B580/Pro) vs. integrované HD/UHD/Iris/Arc Graphics
+            bool isDedicatedArc = hw.Name.Contains("Arc A", StringComparison.OrdinalIgnoreCase) ||
+                                  hw.Name.Contains("Arc B", StringComparison.OrdinalIgnoreCase) ||
+                                  hw.Name.Contains("Arc Pro", StringComparison.OrdinalIgnoreCase);
+            return isDedicatedArc ? 3 : 1;
         }
         return 0;
     }

@@ -920,7 +920,9 @@ public class LinuxHardwareReader : IHardwareReader {
                 return null;
             }
             string output = proc.StandardOutput.ReadToEnd().Trim();
-            proc.WaitForExit(1000);
+            if (!proc.WaitForExit(4000)) {
+                return null;
+            }
             if (proc.ExitCode == 0 && !string.IsNullOrEmpty(output)) {
                 return output.Split('\n')[0].Trim();
             }
@@ -947,7 +949,9 @@ public class LinuxHardwareReader : IHardwareReader {
             }
 
             string line = proc.StandardOutput.ReadLine() ?? string.Empty;
-            proc.WaitForExit(1000);
+            if (!proc.WaitForExit(4000)) {
+                return null;
+            }
 
             if (proc.ExitCode != 0 || string.IsNullOrWhiteSpace(line)) {
                 return null;
