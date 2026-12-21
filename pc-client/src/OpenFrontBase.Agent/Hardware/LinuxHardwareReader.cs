@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net.NetworkInformation;
 using System.Text.RegularExpressions;
 using OpenFrontBase.Agent.Models;
 
@@ -28,6 +29,7 @@ public class LinuxHardwareReader : IHardwareReader {
     private long _prevNetRxBytes;
     private long _prevNetTxBytes;
     private DateTime _prevNetTime = DateTime.UtcNow;
+    private string? _activeNetInterface;
     private double _peakDlMbps = 0.0;
     private double _peakUlMbps = 0.0;
 
@@ -54,6 +56,7 @@ public class LinuxHardwareReader : IHardwareReader {
     }
 
     public SpecsMessage GetStaticSpecs() {
+        _cachedSpecs.NetName = DetectNetworkAdapterName();
         return _cachedSpecs;
     }
 
@@ -143,26 +146,211 @@ public class LinuxHardwareReader : IHardwareReader {
         };
     }
 
-    private static string DetectNetworkAdapterName() {
+    private enum LinuxNetKind {
+        Other,
+        Wifi,
+        Wired
+    }
+
+    private sealed record LinuxNetCandidate(
+        string Name,
+        LinuxNetKind Kind,
+        bool IsVirtual,
+        bool IsUp,
+        bool HasDefaultGateway,
+        long TotalBytes,
+        long RxBytes,
+        long TxBytes);
+
+    private static bool IsVirtualLinuxInterface(string name) {
+        return name == "lo" ||
+               name.StartsWith("docker", StringComparison.Ordinal) ||
+               name.StartsWith("br-", StringComparison.Ordinal) ||
+               name.StartsWith("veth", StringComparison.Ordinal) ||
+               name.StartsWith("virbr", StringComparison.Ordinal) ||
+               name.StartsWith("vmnet", StringComparison.Ordinal) ||
+               name.StartsWith("vboxnet", StringComparison.Ordinal) ||
+               name.StartsWith("cni", StringComparison.Ordinal) ||
+               name.StartsWith("flannel", StringComparison.Ordinal) ||
+               name.StartsWith("podman", StringComparison.Ordinal) ||
+               name.StartsWith("tailscale", StringComparison.Ordinal) ||
+               name.StartsWith("wg", StringComparison.Ordinal) ||
+               name.StartsWith("tun", StringComparison.Ordinal) ||
+               name.StartsWith("tap", StringComparison.Ordinal) ||
+               name.StartsWith("zt", StringComparison.Ordinal) ||
+               name.StartsWith("dummy", StringComparison.Ordinal);
+    }
+
+    private static HashSet<string> ReadDefaultGatewayInterfaces() {
+        var result = new HashSet<string>(StringComparer.Ordinal);
         try {
-            string netDir = "/sys/class/net";
-            if (Directory.Exists(netDir)) {
-                foreach (string iface in Directory.GetDirectories(netDir)) {
-                    string name = Path.GetFileName(iface);
-                    if (name.StartsWith("en") || name.StartsWith("eth")) {
-                        return $"Ethernet ({name})";
+            if (File.Exists("/proc/net/route")) {
+                foreach (string line in File.ReadLines("/proc/net/route").Skip(1)) {
+                    string[] parts = line.Split('\t', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 4 && parts[1] == "00000000") {
+                        // Flag 0x1 = RTF_UP
+                        if (int.TryParse(parts[3], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int flags) && (flags & 0x1) != 0) {
+                            result.Add(parts[0].Trim());
+                        }
                     }
-                    if (name.StartsWith("wl")) {
-                        return $"Wi-Fi ({name})";
+                }
+            }
+        }
+        catch { }
+
+        try {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces()) {
+                if (nic.OperationalStatus == OperationalStatus.Up &&
+                    nic.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
+                    nic.GetIPProperties().GatewayAddresses.Count > 0) {
+                    result.Add(nic.Name);
+                }
+            }
+        }
+        catch { }
+
+        return result;
+    }
+
+    private static Dictionary<string, (long Rx, long Tx)> ReadProcNetDevBytes() {
+        var map = new Dictionary<string, (long Rx, long Tx)>(StringComparer.Ordinal);
+        try {
+            foreach (string line in File.ReadLines("/proc/net/dev").Skip(2)) {
+                string trimmed = line.Trim();
+                int colonIdx = trimmed.IndexOf(':');
+                if (colonIdx <= 0) {
+                    continue;
+                }
+
+                string ifaceName = trimmed[..colonIdx].Trim();
+                string[] stats = trimmed[(colonIdx + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (stats.Length >= 9 &&
+                    long.TryParse(stats[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out long rx) &&
+                    long.TryParse(stats[8], NumberStyles.Integer, CultureInfo.InvariantCulture, out long tx)) {
+                    map[ifaceName] = (rx, tx);
+                }
+            }
+        }
+        catch { }
+        return map;
+    }
+
+    /// <summary>
+    /// CZ: Vybere nejlepší síťové rozhraní: priorita aktivní drátové -> aktivní Wi-Fi -> jiné aktivní a pracující rozhraní.
+    /// EN: Selects the best network interface: active wired -> active Wi-Fi -> other active working interface.
+    /// </summary>
+    private static LinuxNetCandidate? SelectPreferredLinuxNetInterface(bool requireActive) {
+        const string netDir = "/sys/class/net";
+        if (!Directory.Exists(netDir)) {
+            return null;
+        }
+
+        var gatewayIfaces = ReadDefaultGatewayInterfaces();
+        var bytesMap = ReadProcNetDevBytes();
+        var candidates = new List<LinuxNetCandidate>();
+
+        foreach (string ifaceDir in Directory.GetDirectories(netDir)) {
+            string name = Path.GetFileName(ifaceDir);
+            if (name == "lo") {
+                continue;
+            }
+
+            try {
+                bool isVirtual = IsVirtualLinuxInterface(name);
+                bool isWifi = Directory.Exists(Path.Combine(ifaceDir, "wireless")) ||
+                              name.StartsWith("wl", StringComparison.Ordinal);
+
+                bool isWired = false;
+                if (!isWifi && !isVirtual) {
+                    if (name.StartsWith("en", StringComparison.Ordinal) ||
+                        name.StartsWith("eth", StringComparison.Ordinal)) {
+                        isWired = true;
+                    }
+                    else if (Directory.Exists(Path.Combine(ifaceDir, "device"))) {
+                        string typeFile = Path.Combine(ifaceDir, "type");
+                        if (File.Exists(typeFile) && File.ReadAllText(typeFile).Trim() == "1") {
+                            isWired = true;
+                        }
                     }
                 }
 
-                foreach (string iface in Directory.GetDirectories(netDir)) {
-                    string name = Path.GetFileName(iface);
-                    if (name != "lo" && !name.StartsWith("br-") && !name.StartsWith("docker") && !name.StartsWith("veth")) {
-                        return name;
+                LinuxNetKind kind = isWired ? LinuxNetKind.Wired : (isWifi ? LinuxNetKind.Wifi : LinuxNetKind.Other);
+
+                string operFile = Path.Combine(ifaceDir, "operstate");
+                string operState = File.Exists(operFile) ? File.ReadAllText(operFile).Trim().ToLowerInvariant() : "";
+                string carrierFile = Path.Combine(ifaceDir, "carrier");
+                string carrier = "";
+                try {
+                    if (File.Exists(carrierFile)) {
+                        carrier = File.ReadAllText(carrierFile).Trim();
                     }
                 }
+                catch {
+                    // carrier soubor vrací EINVAL, když je rozhraní administrativně dole
+                }
+
+                bool isUp = operState == "up" || (operState == "unknown" && carrier == "1");
+                bool hasGateway = gatewayIfaces.Contains(name);
+
+                long rx = 0;
+                long tx = 0;
+                if (bytesMap.TryGetValue(name, out var counters)) {
+                    rx = counters.Rx;
+                    tx = counters.Tx;
+                }
+
+                candidates.Add(new LinuxNetCandidate(
+                    Name: name,
+                    Kind: kind,
+                    IsVirtual: isVirtual,
+                    IsUp: isUp,
+                    HasDefaultGateway: hasGateway,
+                    TotalBytes: rx + tx,
+                    RxBytes: rx,
+                    TxBytes: tx));
+            }
+            catch {
+                // Ignorujeme chybu čtení konkrétního rozhraní
+            }
+        }
+
+        static int GetPriorityScore(LinuxNetCandidate c) {
+            if (c.IsUp && c.HasDefaultGateway) {
+                if (c.Kind == LinuxNetKind.Wired) return 100;
+                if (c.Kind == LinuxNetKind.Wifi) return 90;
+                if (!c.IsVirtual) return 80;
+                return 70;
+            }
+            if (c.IsUp) {
+                bool hasTraffic = c.TotalBytes > 0;
+                if (c.Kind == LinuxNetKind.Wired) return hasTraffic ? 65 : 60;
+                if (c.Kind == LinuxNetKind.Wifi) return hasTraffic ? 55 : 50;
+                if (!c.IsVirtual) return hasTraffic ? 45 : 40;
+                return hasTraffic ? 35 : 30;
+            }
+            // Neaktivní fallback (jen pro název při offline stavu)
+            if (c.Kind == LinuxNetKind.Wired) return 20;
+            if (c.Kind == LinuxNetKind.Wifi) return 15;
+            if (!c.IsVirtual) return 10;
+            return 0;
+        }
+
+        return candidates
+            .Where(c => !requireActive || c.IsUp || c.HasDefaultGateway)
+            .OrderByDescending(GetPriorityScore)
+            .ThenByDescending(c => c.TotalBytes)
+            .FirstOrDefault();
+    }
+
+    private static string DetectNetworkAdapterName() {
+        try {
+            var best = SelectPreferredLinuxNetInterface(requireActive: false);
+            if (best != null) {
+                return best.Kind switch {
+                    LinuxNetKind.Wired => $"Ethernet ({best.Name})",
+                    LinuxNetKind.Wifi => $"Wi-Fi ({best.Name})",
+                    _ => best.Name
+                };
             }
         }
         catch { }
@@ -1069,25 +1257,35 @@ public class LinuxHardwareReader : IHardwareReader {
 
     private NetStats ReadNetworkSpeed() {
         try {
-            long rxTotal = 0;
-            long txTotal = 0;
-
-            foreach (string line in File.ReadLines("/proc/net/dev").Skip(2)) {
-                string trimmed = line.Trim();
-                if (trimmed.StartsWith("lo:")) {
-                    continue;
-                }
-
-                string[] parts = trimmed.Split(new char[] { ':', ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 10) {
-                    rxTotal += long.Parse(parts[1], CultureInfo.InvariantCulture);
-                    txTotal += long.Parse(parts[9], CultureInfo.InvariantCulture);
-                }
+            var active = SelectPreferredLinuxNetInterface(requireActive: true);
+            if (active == null) {
+                _activeNetInterface = null;
+                _prevNetRxBytes = 0;
+                _prevNetTxBytes = 0;
+                _prevNetTime = DateTime.UtcNow;
+                return new NetStats {
+                    DownloadPeak = _peakDlMbps,
+                    UploadPeak = _peakUlMbps
+                };
             }
 
+            long rxTotal = active.RxBytes;
+            long txTotal = active.TxBytes;
             var now = DateTime.UtcNow;
-            double seconds = (now - _prevNetTime).TotalSeconds;
 
+            // Při přepnutí rozhraní (např. Ethernet <-> Wi-Fi) resetujeme předchozí čítač, aby nevznikl falešný skok
+            if (!string.Equals(_activeNetInterface, active.Name, StringComparison.Ordinal)) {
+                _activeNetInterface = active.Name;
+                _prevNetRxBytes = rxTotal;
+                _prevNetTxBytes = txTotal;
+                _prevNetTime = now;
+                return new NetStats {
+                    DownloadPeak = _peakDlMbps,
+                    UploadPeak = _peakUlMbps
+                };
+            }
+
+            double seconds = (now - _prevNetTime).TotalSeconds;
             double dlMbps = 0.0;
             double ulMbps = 0.0;
 

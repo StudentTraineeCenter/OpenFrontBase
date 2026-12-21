@@ -1,3 +1,4 @@
+using System.Net.NetworkInformation;
 using LibreHardwareMonitor.Hardware;
 using OpenFrontBase.Agent.Models;
 
@@ -14,6 +15,7 @@ public class WindowsHardwareReader : IHardwareReader {
     private long _prevNetRxBytes;
     private long _prevNetTxBytes;
     private DateTime _prevNetTime = DateTime.UtcNow;
+    private string? _activeNetInterfaceId;
     private double _peakDlMbps = 0.0;
     private double _peakUlMbps = 0.0;
 
@@ -27,6 +29,36 @@ public class WindowsHardwareReader : IHardwareReader {
             IsNetworkEnabled = true
         };
         _computer.Open();
+    }
+
+    private static int GetGpuPriority(IHardware hw) {
+        if (hw.HardwareType == HardwareType.GpuNvidia) {
+            return 3; // Dedikovaná NVIDIA
+        }
+        if (hw.HardwareType == HardwareType.GpuAmd) {
+            bool isIntegratedAmd = hw.Name.Equals("AMD Radeon(TM) Graphics", StringComparison.OrdinalIgnoreCase) ||
+                                   hw.Name.Equals("AMD Radeon Graphics", StringComparison.OrdinalIgnoreCase);
+            return isIntegratedAmd ? 1 : 3;
+        }
+        if (hw.HardwareType == HardwareType.GpuIntel) {
+            bool isDedicatedArc = hw.Name.Contains("Arc", StringComparison.OrdinalIgnoreCase);
+            return isDedicatedArc ? 3 : 1; // Dedikovaná Intel Arc vs. integrovaná HD/UHD/Iris
+        }
+        return 0;
+    }
+
+    private IHardware? SelectPreferredGpu() {
+        IHardware? best = null;
+        int bestPriority = 0;
+
+        foreach (IHardware hw in _computer.Hardware) {
+            int priority = GetGpuPriority(hw);
+            if (priority > bestPriority) {
+                bestPriority = priority;
+                best = hw;
+            }
+        }
+        return best;
     }
 
     public SpecsMessage GetStaticSpecs() {
@@ -48,17 +80,6 @@ public class WindowsHardwareReader : IHardwareReader {
                     cpuVendor = "Intel";
                 }
             }
-            else if (hw.HardwareType == HardwareType.GpuNvidia ||
-                     hw.HardwareType == HardwareType.GpuAmd ||
-                     hw.HardwareType == HardwareType.GpuIntel) {
-                gpuName = hw.Name;
-                gpuVendor = hw.HardwareType switch {
-                    HardwareType.GpuNvidia => "NVIDIA",
-                    HardwareType.GpuAmd => "AMD",
-                    HardwareType.GpuIntel => "Intel",
-                    _ => "Unknown"
-                };
-            }
             else if (hw.HardwareType == HardwareType.Motherboard) {
                 mbName = hw.Name;
             }
@@ -68,6 +89,17 @@ public class WindowsHardwareReader : IHardwareReader {
             else if (hw.HardwareType == HardwareType.Storage && diskName == "Windows System Disk") {
                 diskName = hw.Name;
             }
+        }
+
+        IHardware? preferredGpu = SelectPreferredGpu();
+        if (preferredGpu != null) {
+            gpuName = preferredGpu.Name;
+            gpuVendor = preferredGpu.HardwareType switch {
+                HardwareType.GpuNvidia => "NVIDIA",
+                HardwareType.GpuAmd => "AMD",
+                HardwareType.GpuIntel => "Intel",
+                _ => "Unknown"
+            };
         }
 
         int diskTotalGb = 0;
@@ -94,13 +126,133 @@ public class WindowsHardwareReader : IHardwareReader {
         };
     }
 
+    private enum WinNetKind {
+        Other,
+        Wifi,
+        Wired
+    }
+
+    private sealed record WinNetCandidate(
+        NetworkInterface Nic,
+        WinNetKind Kind,
+        bool IsVirtual,
+        bool IsUp,
+        bool HasDefaultGateway,
+        long RxBytes,
+        long TxBytes) {
+        public long TotalBytes => RxBytes + TxBytes;
+    }
+
+    private static bool IsVirtualWindowsAdapter(NetworkInterface nic) {
+        if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) {
+            return true;
+        }
+
+        string text = $"{nic.Name} {nic.Description}";
+        return text.Contains("Hyper-V", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("vEthernet", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("Virtual", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("VMware", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("VirtualBox", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("WSL", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("Loopback", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("Bluetooth", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("TAP-Windows", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("WireGuard", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("ZeroTier", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("Tailscale", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("Npcap", StringComparison.OrdinalIgnoreCase) ||
+               text.Contains("Pseudo", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// CZ: Vybere nejlepší síťové rozhraní na Windows: aktivní drátové -> aktivní Wi-Fi -> jiné aktivní a pracující rozhraní.
+    /// EN: Selects the best network interface on Windows: active wired -> active Wi-Fi -> other active working interface.
+    /// </summary>
+    private static WinNetCandidate? SelectPreferredWindowsNetInterface(bool requireActive) {
+        var candidates = new List<WinNetCandidate>();
+        try {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces()) {
+                if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) {
+                    continue;
+                }
+
+                try {
+                    bool isVirtual = IsVirtualWindowsAdapter(nic);
+                    WinNetKind kind = nic.NetworkInterfaceType switch {
+                        NetworkInterfaceType.Wireless80211 => WinNetKind.Wifi,
+                        NetworkInterfaceType.Ethernet or
+                        NetworkInterfaceType.GigabitEthernet or
+                        NetworkInterfaceType.FastEthernetT or
+                        NetworkInterfaceType.FastEthernetFx or
+                        NetworkInterfaceType.Ethernet3Megabit => isVirtual ? WinNetKind.Other : WinNetKind.Wired,
+                        _ => WinNetKind.Other
+                    };
+
+                    bool isUp = nic.OperationalStatus == OperationalStatus.Up;
+                    bool hasGateway = false;
+                    try {
+                        hasGateway = nic.GetIPProperties().GatewayAddresses.Count > 0;
+                    }
+                    catch { }
+
+                    long rx = 0;
+                    long tx = 0;
+                    try {
+                        var stats = nic.GetIPStatistics();
+                        rx = stats.BytesReceived;
+                        tx = stats.BytesSent;
+                    }
+                    catch { }
+
+                    candidates.Add(new WinNetCandidate(
+                        Nic: nic,
+                        Kind: kind,
+                        IsVirtual: isVirtual,
+                        IsUp: isUp,
+                        HasDefaultGateway: hasGateway,
+                        RxBytes: rx,
+                        TxBytes: tx));
+                }
+                catch { }
+            }
+        }
+        catch {
+            return null;
+        }
+
+        static int GetPriorityScore(WinNetCandidate c) {
+            if (c.IsUp && c.HasDefaultGateway) {
+                if (c.Kind == WinNetKind.Wired) return 100;
+                if (c.Kind == WinNetKind.Wifi) return 90;
+                if (!c.IsVirtual) return 80;
+                return 70;
+            }
+            if (c.IsUp) {
+                bool hasTraffic = c.TotalBytes > 0;
+                if (c.Kind == WinNetKind.Wired) return hasTraffic ? 65 : 60;
+                if (c.Kind == WinNetKind.Wifi) return hasTraffic ? 55 : 50;
+                if (!c.IsVirtual) return hasTraffic ? 45 : 40;
+                return hasTraffic ? 35 : 30;
+            }
+            if (c.Kind == WinNetKind.Wired) return 20;
+            if (c.Kind == WinNetKind.Wifi) return 15;
+            if (!c.IsVirtual) return 10;
+            return 0;
+        }
+
+        return candidates
+            .Where(c => !requireActive || c.IsUp)
+            .OrderByDescending(GetPriorityScore)
+            .ThenByDescending(c => c.TotalBytes)
+            .FirstOrDefault();
+    }
+
     private static string DetectNetworkAdapterName() {
         try {
-            foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
-                if (nic.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
-                    nic.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback) {
-                    return !string.IsNullOrWhiteSpace(nic.Description) ? nic.Description : nic.Name;
-                }
+            var best = SelectPreferredWindowsNetInterface(requireActive: false);
+            if (best != null) {
+                return !string.IsNullOrWhiteSpace(best.Nic.Description) ? best.Nic.Description : best.Nic.Name;
             }
         }
         catch { }
@@ -115,7 +267,13 @@ public class WindowsHardwareReader : IHardwareReader {
             ScreenOn = true
         };
 
+        IHardware? preferredGpu = SelectPreferredGpu();
+
         foreach (IHardware hw in _computer.Hardware) {
+            if (GetGpuPriority(hw) > 0 && hw != preferredGpu) {
+                continue;
+            }
+
             hw.Update();
 
             if (hw.HardwareType == HardwareType.Cpu) {
@@ -153,9 +311,7 @@ public class WindowsHardwareReader : IHardwareReader {
                     }
                 }
             }
-            else if (hw.HardwareType == HardwareType.GpuNvidia ||
-                     hw.HardwareType == HardwareType.GpuAmd ||
-                     hw.HardwareType == HardwareType.GpuIntel) {
+            else if (hw == preferredGpu) {
                 foreach (ISensor s in hw.Sensors) {
                     if (s.SensorType == SensorType.Load && s.Name.Contains("Core")) {
                         stat.Gpu.Load = (int)Math.Round(s.Value ?? 0);
@@ -172,7 +328,7 @@ public class WindowsHardwareReader : IHardwareReader {
                     else if (s.SensorType == SensorType.Fan && s.Name.Contains("Fan")) {
                         stat.Gpu.FanRpm = (int)Math.Round(s.Value ?? 0);
                     }
-                    else if (s.SensorType == SensorType.Power && s.Name.Contains("Package")) {
+                    else if (s.SensorType == SensorType.Power && (s.Name.Contains("Package") || (s.Name.Contains("Power") && stat.Gpu.PowerWatts == 0))) {
                         stat.Gpu.PowerWatts = (int)Math.Round(s.Value ?? 0);
                     }
                     else if (s.SensorType == SensorType.SmallData && s.Name.Contains("GPU Memory Used")) {
@@ -226,21 +382,34 @@ public class WindowsHardwareReader : IHardwareReader {
 
     private NetStats ReadNetworkSpeed() {
         try {
-            long rxTotal = 0;
-            long txTotal = 0;
-
-            foreach (var nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()) {
-                if (nic.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
-                    nic.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback) {
-                    var stats = nic.GetIPStatistics();
-                    rxTotal += stats.BytesReceived;
-                    txTotal += stats.BytesSent;
-                }
+            var active = SelectPreferredWindowsNetInterface(requireActive: true);
+            if (active == null) {
+                _activeNetInterfaceId = null;
+                _prevNetRxBytes = 0;
+                _prevNetTxBytes = 0;
+                _prevNetTime = DateTime.UtcNow;
+                return new NetStats {
+                    DownloadPeak = _peakDlMbps,
+                    UploadPeak = _peakUlMbps
+                };
             }
 
+            long rxTotal = active.RxBytes;
+            long txTotal = active.TxBytes;
             var now = DateTime.UtcNow;
-            double seconds = (now - _prevNetTime).TotalSeconds;
 
+            if (!string.Equals(_activeNetInterfaceId, active.Nic.Id, StringComparison.Ordinal)) {
+                _activeNetInterfaceId = active.Nic.Id;
+                _prevNetRxBytes = rxTotal;
+                _prevNetTxBytes = txTotal;
+                _prevNetTime = now;
+                return new NetStats {
+                    DownloadPeak = _peakDlMbps,
+                    UploadPeak = _peakUlMbps
+                };
+            }
+
+            double seconds = (now - _prevNetTime).TotalSeconds;
             double dlMbps = 0.0;
             double ulMbps = 0.0;
 

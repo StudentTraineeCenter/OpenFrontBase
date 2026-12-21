@@ -27,17 +27,32 @@ The plugin captures real-time agent lifecycle events and metrics and streams the
 ### Installation
 
 #### Linux
+
+**Option 1 — Install script (recommended):**
+```bash
+chmod +x hermes_plugin/install.sh
+./hermes_plugin/install.sh
+```
+
+**Option 2 — Manual installation:**
 Copy the plugin files into the user's Hermes plugins directory:
 ```bash
 mkdir -p ~/.hermes/plugins/openfront
-cp hermes_plugin/* ~/.hermes/plugins/openfront/
+cp hermes_plugin/plugin.yaml hermes_plugin/__init__.py ~/.hermes/plugins/openfront/
 ```
 
 #### Windows
-Copy the plugin files into `%USERPROFILE%\.hermes\plugins\openfront`:
+
+**Option 1 — PowerShell script (recommended):**
 ```powershell
-New-Item -ItemType Directory -Force -Path "$HOME\.hermes\plugins\openfront"
-Copy-Item hermes_plugin\* "$HOME\.hermes\plugins\openfront\"
+powershell -ExecutionPolicy Bypass -File .\hermes_plugin\install.ps1
+```
+
+**Option 2 — Manual installation:**
+Copy the plugin files into `%LOCALAPPDATA%\hermes\plugins\openfront` (`C:\Users\<user>\AppData\Local\hermes\plugins\openfront`):
+```powershell
+New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\hermes\plugins\openfront"
+Copy-Item hermes_plugin\plugin.yaml, hermes_plugin\__init__.py "$env:LOCALAPPDATA\hermes\plugins\openfront\"
 ```
 
 ### Enabling & Verification
@@ -79,17 +94,32 @@ Plugin zachytává v reálném čase události životního cyklu agenta a před�
 ### Instalace
 
 #### Linux
+
+**Možnost 1 — Instalační skript (doporučeno):**
+```bash
+chmod +x hermes_plugin/install.sh
+./hermes_plugin/install.sh
+```
+
+**Možnost 2 — Ruční instalace:**
 Zkopírujte soubory pluginu do adresáře pluginů Hermese:
 ```bash
 mkdir -p ~/.hermes/plugins/openfront
-cp hermes_plugin/* ~/.hermes/plugins/openfront/
+cp hermes_plugin/plugin.yaml hermes_plugin/__init__.py ~/.hermes/plugins/openfront/
 ```
 
 #### Windows
-Zkopírujte soubory do uživatelského profilu:
+
+**Možnost 1 — PowerShell skript (doporučeno):**
 ```powershell
-New-Item -ItemType Directory -Force -Path "$HOME\.hermes\plugins\openfront"
-Copy-Item hermes_plugin\* "$HOME\.hermes\plugins\openfront\"
+powershell -ExecutionPolicy Bypass -File .\hermes_plugin\install.ps1
+```
+
+**Možnost 2 — Ruční instalace:**
+Zkopírujte soubory pluginu do `%LOCALAPPDATA%\hermes\plugins\openfront` (`C:\Users\<uživatel>\AppData\Local\hermes\plugins\openfront`):
+```powershell
+New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\hermes\plugins\openfront"
+Copy-Item hermes_plugin\plugin.yaml, hermes_plugin\__init__.py "$env:LOCALAPPDATA\hermes\plugins\openfront\"
 ```
 
 ### Aktivace a kontrola
