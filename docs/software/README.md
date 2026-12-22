@@ -175,7 +175,7 @@ Složku `publish-win` zkopíruj na Windows 11 a spusť `OpenFrontBase.Agent.exe`
 > **Práva Správce jsou nutná:** Windows verze agenta používá knihovnu `LibreHardwareMonitorLib`. Bez spuštění jako **Správce** se sice připojí k panelu, ale senzory jako teplota CPU, spotřeba a otáčky ventilátorů budou hlásit `0`.
 
 > [!NOTE]
-> - **Windows Defender a `WinRing0`:** Windows Defender na Windows 11 občas blokuje ovladač `WinRing0` z `LibreHardwareMonitorLib 0.9.3` jako `VulnerableDriver:WinNT/Winring0`. Pokud zůstanou senzory CPU na nule nebo Defender zobrazí upozornění, přidej složku s agentem do výjimek Defenderu.
+> - **Ovladač `PawnIO` (`LibreHardwareMonitorLib 0.9.6`):** Aktuální verze knihovny používá moderní podepsaný ovladač **PawnIO** místo staršího `WinRing0`, takže ji Windows Defender neblokuje. Pokud CPU teplota nebo ventilátory zůstávají na `0` i s právy správce, nainstaluj ovladač **PawnIO** (např. z [pawnio.eu](https://pawnio.eu/)).
 > - **Více COM portů v systému:** Režim `"Port": "auto"` v [`appsettings.json`](../../pc-client/src/OpenFrontBase.Agent/appsettings.json) na Windows vybere první dostupný `COM` port. Pokud máš v PC více COM portů (např. `COM1` na desce nebo Bluetooth porty), nastav v `appsettings.json` přesný port ze Správce zařízení, např.:
 >   ```json
 >   "Serial": {
@@ -208,7 +208,7 @@ Podrobný postup instalace a aktivace pluginu pro Linux i Windows najdeš v [`he
 | V logu agenta běží `[DRY-RUN TX]` | Agent nenašel sériový port desky. Zkontroluj datový USB kabel, skupinu `uucp`/`dialout` (Linux) nebo ovladač CH343 / konkrétní `COMx` v `appsettings.json` (Windows). |
 | Displej po 15 s sám zhasne | Normální chování úsporného režimu, pokud po sériové lince déle než 15 s nepřijdou žádná `stat` data z PC. Jakmile agent začne posílat data (nebo klikneš na panel), displej se probudí. |
 | Po nahrání firmwaru je obrazovka černá nebo se restartuje | Zkontroluj v Arduino IDE volbu **PSRAM: `OPI PSRAM`** a verzi knihovny **LVGL 8.4.x** (nikoliv 9.x). |
-| CPU teplota / ventilátor na Windows ukazuje `0` | Agent neběží jako **Správce**, nebo Windows Defender zablokoval `WinRing0`. |
+| CPU teplota / ventilátor na Windows ukazuje `0` | Agent neběží jako **Správce**, nebo chybí nainstalovaný ovladač **PawnIO** (pro `LibreHardwareMonitorLib 0.9.6`). |
 | CPU ventilátor na Linuxu ukazuje `0 RPM` | Chybí zavedený Super I/O modul (`it87` / `nct6775`) — viz [`docs/fan_setup/README.md`](../fan_setup/README.md). |
 
 #### Navazující dokumentace
@@ -390,7 +390,7 @@ Copy `publish-win` to your Windows 11 PC and run `OpenFrontBase.Agent.exe` **as 
 > **Administrator privileges are required:** The Windows reader uses `LibreHardwareMonitorLib`. Without elevated privileges, the agent will connect to the panel, but CPU temperature, power draw, and motherboard fan sensors will report `0`.
 
 > [!NOTE]
-> - **Windows Defender & `WinRing0`:** Windows Defender on Windows 11 may flag the `WinRing0` kernel driver bundled in `LibreHardwareMonitorLib 0.9.3` as `VulnerableDriver:WinNT/Winring0`. If CPU sensors stay at `0` or Defender blocks it, add an exclusion for the agent folder.
+> - **`PawnIO` driver (`LibreHardwareMonitorLib 0.9.6`):** The current library version uses the modern signed **PawnIO** driver instead of the legacy `WinRing0`, avoiding Windows Defender false positives. If CPU temperature or fan sensors still report `0` even as Administrator, install the **PawnIO** driver (e.g., from [pawnio.eu](https://pawnio.eu/)).
 > - **Multiple COM ports:** On Windows, `"Port": "auto"` in [`appsettings.json`](../../pc-client/src/OpenFrontBase.Agent/appsettings.json) selects the first available `COM` port. If your PC has multiple COM ports (such as onboard `COM1` or Bluetooth serial ports), specify the exact port from Device Manager in `appsettings.json`:
 >   ```json
 >   "Serial": {
@@ -423,7 +423,7 @@ See [`hermes_plugin/README.md`](../../hermes_plugin/README.md) for full installa
 | Agent logs `[DRY-RUN TX]` | Serial port was not detected. Verify the USB data cable, `uucp`/`dialout` group membership (Linux), or CH343 driver / explicit `COMx` in `appsettings.json` (Windows). |
 | Display turns off after 15 seconds | Expected power-saving behavior when no `stat` messages arrive over serial for 15 s. The screen wakes automatically when telemetry resumes or upon any touch/button press. |
 | Black screen or boot loop after flashing | Verify **PSRAM: `OPI PSRAM`** in Arduino IDE and make sure **LVGL 8.4.x** (not 9.x) is installed. |
-| CPU temp / fan shows `0` on Windows | Agent is not running **as Administrator**, or Windows Defender blocked `WinRing0`. |
+| CPU temp / fan shows `0` on Windows | Agent is not running **as Administrator**, or the **PawnIO** driver (used by `LibreHardwareMonitorLib 0.9.6`) is not installed. |
 | CPU fan shows `0 RPM` on Linux | Super I/O driver (`it87` / `nct6775`) is not loaded — see [`docs/fan_setup/README.md`](../fan_setup/README.md). |
 
 #### Related Documentation
