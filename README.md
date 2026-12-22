@@ -18,7 +18,13 @@
 ![Windows](https://custom-icon-badges.demolab.com/badge/Windows-0078D6?style=for-the-badge&logo=windows11&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black)
 
-*Tested on an x86_64 systems. / Otestováno na x86_64 platformě.*
+*Otestováno na x86_64 platformě. / Tested on x86_64 systems.*
+
+### Specificky na / Specifically on:
+- AMD Ryzen 7 5800X (Windows 11 / CachyOS)
+- AMD Ryzen 5 5600H (Windows 11 / Fedora)
+- AMD Phenom II X4 955 (Linux Mint 27)
+- Intel Core I7 4790K (Windows 11)
 
 ## Struktura projektu / Project Structure
 - `firmware/` – ESP32-S3 Arduino C++ firmware & LVGL 8.4.0 UI
