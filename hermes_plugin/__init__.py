@@ -335,9 +335,6 @@ def _emit_state() -> None:
             if total_mem >= current_mem or current_mem < 1024:
                 _state["mem_mb"] = total_mem
 
-        # Aktualizace celkové rychlosti tok/s za dosavadní dobu práce
-        _update_turn_tok_s_locked(time.monotonic())
-
         # Aktualizace zobrazení kontextového okna (využitý / maximální)
         effective_max_ctx = _runtime_max_context or _fallback_max_context
         _state["ctx"] = _format_context_window(_cached_used_tokens, effective_max_ctx)
@@ -457,12 +454,15 @@ def _on_pre_api_request(*args: Any, **kwargs: Any) -> None:
 
 
 def _on_post_api_request(*args: Any, **kwargs: Any) -> None:
-    global _turn_committed_tokens, _current_iter_stream_tokens
+    global _turn_active, _turn_committed_tokens, _current_iter_stream_tokens
     global _cached_used_tokens, _fallback_max_context
 
     usage = kwargs.get("usage")
     ctx_l = kwargs.get("context_length") or kwargs.get("max_context_length")
     assistant_chars = kwargs.get("assistant_content_chars")
+    finish_reason = str(kwargs.get("finish_reason") or "").lower()
+    tool_call_count = kwargs.get("assistant_tool_call_count")
+    now = time.monotonic()
 
     with _lock:
         iter_output_tokens = 0
@@ -487,6 +487,14 @@ def _on_post_api_request(*args: Any, **kwargs: Any) -> None:
 
         if ctx_l and isinstance(ctx_l, (int, float)) and ctx_l > 0:
             _fallback_max_context = int(ctx_l)
+
+        _update_turn_tok_s_locked(now)
+
+        # Pokud model dokončil finální odpověď bez dalšího volání nástroje, ukončíme měření tahu
+        no_tools = tool_call_count == 0 or (tool_call_count is None and finish_reason in ("stop", "end_turn"))
+        if no_tools and finish_reason in ("stop", "end_turn", "length"):
+            _turn_active = False
+            _state["status"] = "Idle"
 
     _emit_state()
 
@@ -525,6 +533,7 @@ def _on_stream_delta(*args: Any, **kwargs: Any) -> None:
 
         if now - _last_stream_emit >= 0.25:
             _last_stream_emit = now
+            _update_turn_tok_s_locked(now)
             should_emit = True
 
     if should_emit:
@@ -532,6 +541,9 @@ def _on_stream_delta(*args: Any, **kwargs: Any) -> None:
 
 
 def _on_stream_end(*args: Any, **kwargs: Any) -> None:
+    now = time.monotonic()
+    with _lock:
+        _update_turn_tok_s_locked(now)
     _emit_state()
 
 
