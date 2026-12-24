@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -41,19 +42,22 @@ _state: dict[str, Any] = {
     "ctx": "-"
 }
 
-_stream_start_time: float = 0.0
-_stream_tokens_count: int = 0
+_turn_active: bool = False
+_turn_start_time: float = 0.0
+_turn_committed_tokens: int = 0
+_current_iter_stream_tokens: int = 0
 _last_stream_emit: float = 0.0
 _bg_thread_started: bool = False
 
-_cached_max_context: int = 256000
+_runtime_max_context: int = 0
+_fallback_max_context: int = 0
 _cached_used_tokens: int = 0
 _discovered_llm_mem_mb: int = 0
 
 
 def _format_context_window(used_tokens: int, max_tokens: int) -> str:
     """Formátuje zobrazení kontextového okna vždy jako: využitý / maximální."""
-    def _fmt(v: int) -> str:
+    def _fmt_used(v: int) -> str:
         if v >= 1_000_000:
             val = v / 1_000_000
             return f"{val:.1f}M" if val % 1 != 0 else f"{int(val)}M"
@@ -62,25 +66,102 @@ def _format_context_window(used_tokens: int, max_tokens: int) -> str:
             return f"{val:.1f}K" if val % 1 != 0 else f"{int(val)}K"
         return str(v)
 
+    def _fmt_max(v: int) -> str:
+        if v >= 1_048_576 and v % 1_048_576 == 0:
+            return f"{v // 1_048_576}M"
+        if v >= 1_024 and v % 1_024 == 0:
+            return f"{v // 1_024}K"
+        return _fmt_used(v)
+
     if max_tokens > 0:
-        used_str = _fmt(used_tokens) if used_tokens > 0 else "0"
-        return f"{used_str} / {_fmt(max_tokens)}"
+        used_str = _fmt_used(used_tokens) if used_tokens > 0 else "0"
+        return f"{used_str} / {_fmt_max(max_tokens)}"
     elif used_tokens > 0:
-        return f"{_fmt(used_tokens)} tok"
+        return f"{_fmt_used(used_tokens)} tok"
     return "-"
+
+
+def _extract_ctx_from_cmdline(cmdline: list[str]) -> Optional[int]:
+    """Vytáhne velikost kontextu z argumentů lokálního runneru (-c, --ctx-size, --max-model-len)."""
+    flags = ("-c", "--ctx-size", "--max-model-len")
+    for idx, arg in enumerate(cmdline):
+        for flag in flags:
+            if arg == flag and idx + 1 < len(cmdline):
+                try:
+                    val = int(cmdline[idx + 1])
+                    if val > 0:
+                        return val
+                except ValueError:
+                    pass
+            elif arg.startswith(flag + "="):
+                try:
+                    val = int(arg.split("=", 1)[1])
+                    if val > 0:
+                        return val
+                except ValueError:
+                    pass
+    return None
+
+
+def _detect_lm_studio(preferred_model: Optional[str] = None) -> Tuple[Optional[str], Optional[int], Optional[int]]:
+    """
+    Zjišťuje aktivně načtený model a jeho kontextové okno z LM Studio API (/api/v0/models).
+    Vrací: (model_name, loaded_context_length, max_context_length).
+    """
+    for endpoint in ["http://127.0.0.1:1234/api/v0/models", "http://localhost:1234/api/v0/models"]:
+        try:
+            req = urllib.request.Request(endpoint, headers={"User-Agent": "OpenFront/1.0"})
+            with urllib.request.urlopen(req, timeout=0.3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                models = data.get("data", [])
+                if not isinstance(models, list):
+                    return None, None, None
+
+                loaded = [m for m in models if isinstance(m, dict) and m.get("state") == "loaded"]
+                if not loaded:
+                    return None, None, None
+
+                chosen = loaded[0]
+                if preferred_model and preferred_model not in ("Hermes Agent", "-"):
+                    pref_low = preferred_model.lower()
+                    for m in loaded:
+                        mid = str(m.get("id") or "").lower()
+                        if mid == pref_low or pref_low in mid or mid in pref_low:
+                            chosen = m
+                            break
+
+                model_name = chosen.get("id")
+                loaded_ctx = chosen.get("loaded_context_length")
+                max_ctx = chosen.get("max_context_length")
+                loaded_ctx_int = int(loaded_ctx) if isinstance(loaded_ctx, (int, float)) and loaded_ctx > 0 else None
+                max_ctx_int = int(max_ctx) if isinstance(max_ctx, (int, float)) and max_ctx > 0 else None
+                return model_name, loaded_ctx_int, max_ctx_int
+        except Exception:
+            pass
+    return None, None, None
 
 
 def _detect_local_llm(preferred_model: Optional[str] = None) -> Tuple[int, Optional[str], Optional[int]]:
     """
-    Zjišťuje využití paměti a parametry lokálního LLM (Ollama API a procesy llama-server/ollama).
+    Zjišťuje využití paměti a parametry lokálního LLM (LM Studio, Ollama a procesy llama-server/ollama/vLLM).
     Vrací: (memory_mb, model_name, max_context_length).
     """
-    global _discovered_llm_mem_mb, _cached_max_context
+    global _discovered_llm_mem_mb, _runtime_max_context, _fallback_max_context
     ollama_mem_mb = 0
     model_name: Optional[str] = None
-    ctx_len: Optional[int] = None
+    runtime_ctx: Optional[int] = None
+    fallback_ctx: Optional[int] = None
 
-    # 1. Kontrola aktivních modelů v paměti Ollama (/api/ps)
+    # 1. Kontrola aktivních modelů v LM Studio (/api/v0/models)
+    lms_name, lms_loaded_ctx, lms_max_ctx = _detect_lm_studio(preferred_model=preferred_model)
+    if lms_name:
+        model_name = lms_name
+    if lms_loaded_ctx:
+        runtime_ctx = lms_loaded_ctx
+    if lms_max_ctx:
+        fallback_ctx = lms_max_ctx
+
+    # 2. Kontrola aktivních modelů v paměti Ollama (/api/ps)
     for endpoint in ["http://127.0.0.1:11434/api/ps", "http://localhost:11434/api/ps"]:
         try:
             req = urllib.request.Request(endpoint, headers={"User-Agent": "OpenFront/1.0"})
@@ -89,8 +170,11 @@ def _detect_local_llm(preferred_model: Optional[str] = None) -> Tuple[int, Optio
                 models = data.get("models", [])
                 if models:
                     m = models[0]
-                    model_name = m.get("name")
-                    ctx_len = m.get("context_length")
+                    if not model_name:
+                        model_name = m.get("name")
+                    ol_ctx = m.get("context_length")
+                    if not runtime_ctx and isinstance(ol_ctx, (int, float)) and ol_ctx > 0:
+                        runtime_ctx = int(ol_ctx)
                     size_bytes = m.get("size", 0)
                     if size_bytes > 0:
                         ollama_mem_mb = int(size_bytes / (1024 * 1024))
@@ -98,21 +182,26 @@ def _detect_local_llm(preferred_model: Optional[str] = None) -> Tuple[int, Optio
         except Exception:
             pass
 
-    # 2. Inspekce paměti procesů lokálního runneru (llama-server, ollama, vLLM)
+    # 3. Inspekce paměti a argumentů procesů lokálního runneru (LM Studio, llama-server, ollama, vLLM)
     proc_mem_bytes = 0
     if psutil is not None:
         try:
-            keywords = ("llama-server", "ollama", "vllm", "llama.cpp")
+            keywords = ("llama-server", "ollama", "vllm", "llama.cpp", "lm-studio", "lm studio", "lmstudio")
             for p in psutil.process_iter(["name", "cmdline", "memory_info"]):
                 try:
                     pname = (p.info.get("name") or "").lower()
-                    cmd = " ".join(p.info.get("cmdline") or []).lower()
+                    cmdline = p.info.get("cmdline") or []
+                    cmd = " ".join(cmdline).lower()
                     if any(k in pname or k in cmd for k in keywords):
-                        if "python" in pname and "ollama" not in cmd:
+                        if "python" in pname and "ollama" not in cmd and "vllm" not in cmd:
                             continue
                         mem_info = p.info.get("memory_info")
                         if mem_info:
                             proc_mem_bytes += mem_info.rss
+                        if not runtime_ctx:
+                            cmd_ctx = _extract_ctx_from_cmdline(cmdline)
+                            if cmd_ctx:
+                                runtime_ctx = cmd_ctx
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
         except Exception:
@@ -120,10 +209,11 @@ def _detect_local_llm(preferred_model: Optional[str] = None) -> Tuple[int, Optio
 
     proc_mem_mb = int(proc_mem_bytes / (1024 * 1024))
 
-    # 3. Zjištění velikosti a kontextu z Ollama (/api/tags)
+    # 4. Zjištění velikosti a kontextu z Ollama (/api/tags a /api/show)
     model_size_mb = 0
     target_model = preferred_model or model_name
     if target_model and target_model != "Hermes Agent" and target_model != "-":
+        matched_ollama_model: Optional[str] = None
         for endpoint in ["http://127.0.0.1:11434/api/tags", "http://localhost:11434/api/tags"]:
             try:
                 req = urllib.request.Request(endpoint, headers={"User-Agent": "OpenFront/1.0"})
@@ -133,16 +223,48 @@ def _detect_local_llm(preferred_model: Optional[str] = None) -> Tuple[int, Optio
                     for m in data.get("models", []):
                         m_name = m.get("name", "")
                         if m_name == target_model or m_name.startswith(base_prefix):
+                            matched_ollama_model = m_name
                             size_b = m.get("size", 0)
                             if size_b > 0:
                                 model_size_mb = int(size_b / (1024 * 1024))
-                                if not ctx_len:
-                                    ctx_len = m.get("details", {}).get("context_length")
+                            if not fallback_ctx:
+                                d_ctx = m.get("details", {}).get("context_length")
+                                if isinstance(d_ctx, (int, float)) and d_ctx > 0:
+                                    fallback_ctx = int(d_ctx)
                             break
-                if model_size_mb > 0:
+                if matched_ollama_model:
                     break
             except Exception:
                 pass
+
+        if matched_ollama_model and not runtime_ctx and not fallback_ctx:
+            for endpoint in ["http://127.0.0.1:11434/api/show", "http://localhost:11434/api/show"]:
+                try:
+                    body = json.dumps({"name": matched_ollama_model}).encode("utf-8")
+                    req = urllib.request.Request(
+                        endpoint,
+                        data=body,
+                        headers={"Content-Type": "application/json", "User-Agent": "OpenFront/1.0"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=0.3) as resp:
+                        info = json.loads(resp.read().decode("utf-8"))
+                        params = str(info.get("parameters") or "")
+                        m_num_ctx = re.search(r"num_ctx\s+(\d+)", params)
+                        if m_num_ctx:
+                            val = int(m_num_ctx.group(1))
+                            if val > 0:
+                                runtime_ctx = val
+                        if not runtime_ctx and not fallback_ctx:
+                            model_info = info.get("model_info")
+                            if isinstance(model_info, dict):
+                                for k, v in model_info.items():
+                                    if k.endswith(".context_length") and isinstance(v, (int, float)) and v > 0:
+                                        fallback_ctx = int(v)
+                                        break
+                    break
+                except Exception:
+                    pass
 
     total_llm_mem = max(ollama_mem_mb, proc_mem_mb, model_size_mb)
 
@@ -152,10 +274,18 @@ def _detect_local_llm(preferred_model: Optional[str] = None) -> Tuple[int, Optio
     elif _discovered_llm_mem_mb > 0:
         total_llm_mem = _discovered_llm_mem_mb
 
-    if ctx_len and ctx_len > 0:
-        _cached_max_context = ctx_len
+    with _lock:
+        if runtime_ctx and runtime_ctx > 0:
+            _runtime_max_context = runtime_ctx
+        elif not lms_name and ollama_mem_mb == 0:
+            # Žádný lokální model není aktivně načten — neuplatňuj zastaralý lokální limit
+            _runtime_max_context = 0
 
-    return total_llm_mem, model_name, ctx_len
+        if fallback_ctx and fallback_ctx > 0:
+            _fallback_max_context = fallback_ctx
+
+    effective_ctx = runtime_ctx or fallback_ctx
+    return total_llm_mem, model_name, effective_ctx
 
 
 def _get_agent_process_memory_mb() -> int:
@@ -175,12 +305,23 @@ def _get_agent_process_memory_mb() -> int:
     return 0
 
 
+def _update_turn_tok_s_locked(now: float) -> None:
+    """Aktualizuje tok/s za celou dobu aktuální práce agenta (od pre_llm_call po post_llm_call)."""
+    if not _turn_active or _turn_start_time <= 0.0:
+        return
+    total_tokens = _turn_committed_tokens + _current_iter_stream_tokens
+    elapsed = now - _turn_start_time
+    if elapsed > 0.1 and total_tokens > 0:
+        tok_s = round(total_tokens / elapsed, 1)
+        if tok_s > 0.05:
+            _state["tok_s"] = tok_s
+
+
 def _emit_state() -> None:
     """Odešle aktuální stav do sdílených souborů i přes HTTP API."""
-    global _discovered_llm_mem_mb, _cached_max_context, _cached_used_tokens
+    global _discovered_llm_mem_mb, _runtime_max_context, _fallback_max_context, _cached_used_tokens
 
     with _lock:
-        current_name = _state.get("name")
         current_mem = _state.get("mem_mb", 0)
 
     agent_mem = _get_agent_process_memory_mb()
@@ -194,8 +335,12 @@ def _emit_state() -> None:
             if total_mem >= current_mem or current_mem < 1024:
                 _state["mem_mb"] = total_mem
 
+        # Aktualizace celkové rychlosti tok/s za dosavadní dobu práce
+        _update_turn_tok_s_locked(time.monotonic())
+
         # Aktualizace zobrazení kontextového okna (využitý / maximální)
-        _state["ctx"] = _format_context_window(_cached_used_tokens, _cached_max_context)
+        effective_max_ctx = _runtime_max_context or _fallback_max_context
+        _state["ctx"] = _format_context_window(_cached_used_tokens, effective_max_ctx)
 
         payload = dict(_state)
 
@@ -253,11 +398,16 @@ def _on_session_start(*args: Any, **kwargs: Any) -> None:
 
 
 def _on_pre_llm_call(*args: Any, **kwargs: Any) -> None:
-    global _stream_start_time, _stream_tokens_count, _cached_used_tokens
-    _stream_start_time = time.time()
-    _stream_tokens_count = 0
+    global _turn_active, _turn_start_time, _turn_committed_tokens
+    global _current_iter_stream_tokens, _last_stream_emit, _cached_used_tokens
 
     with _lock:
+        _turn_active = True
+        _turn_start_time = time.monotonic()
+        _turn_committed_tokens = 0
+        _current_iter_stream_tokens = 0
+        _last_stream_emit = 0.0
+
         model = kwargs.get("model")
         if model:
             _state["name"] = str(model).split("/")[-1].removesuffix(".gguf")
@@ -280,37 +430,80 @@ def _on_pre_llm_call(*args: Any, **kwargs: Any) -> None:
 
 
 def _on_pre_api_request(*args: Any, **kwargs: Any) -> None:
-    global _cached_used_tokens
+    global _turn_active, _turn_start_time, _turn_committed_tokens
+    global _current_iter_stream_tokens, _cached_used_tokens
+
     tok = kwargs.get("approx_input_tokens")
-    if tok and isinstance(tok, (int, float)) and tok > 0:
-        _cached_used_tokens = int(tok)
     model = kwargs.get("model")
-    if model:
-        with _lock:
+
+    with _lock:
+        if not _turn_active:
+            _turn_active = True
+            _turn_start_time = time.monotonic()
+            _turn_committed_tokens = 0
+            _current_iter_stream_tokens = 0
+        elif _current_iter_stream_tokens > 0:
+            # Fallback pokud předchozí iterace nespustila post_api_request
+            _turn_committed_tokens += _current_iter_stream_tokens
+            _current_iter_stream_tokens = 0
+
+        if tok and isinstance(tok, (int, float)) and tok > 0:
+            _cached_used_tokens = int(tok)
+        if model:
             _state["name"] = str(model).split("/")[-1].removesuffix(".gguf")
+        _state["status"] = "Thinking"
+
     _emit_state()
 
 
 def _on_post_api_request(*args: Any, **kwargs: Any) -> None:
-    global _cached_used_tokens, _cached_max_context
-    usage = kwargs.get("usage")
-    if isinstance(usage, dict):
-        tot = usage.get("total_tokens") or usage.get("prompt_tokens")
-        if tot and isinstance(tot, (int, float)) and tot > 0:
-            _cached_used_tokens = int(tot)
+    global _turn_committed_tokens, _current_iter_stream_tokens
+    global _cached_used_tokens, _fallback_max_context
 
-    ctx_l = kwargs.get("context_length")
-    if ctx_l and isinstance(ctx_l, (int, float)) and ctx_l > 0:
-        _cached_max_context = int(ctx_l)
+    usage = kwargs.get("usage")
+    ctx_l = kwargs.get("context_length") or kwargs.get("max_context_length")
+    assistant_chars = kwargs.get("assistant_content_chars")
+
+    with _lock:
+        iter_output_tokens = 0
+        if isinstance(usage, dict):
+            tot = usage.get("total_tokens") or usage.get("prompt_tokens")
+            if tot and isinstance(tot, (int, float)) and tot > 0:
+                _cached_used_tokens = int(tot)
+
+            out = usage.get("completion_tokens") or usage.get("output_tokens")
+            if out and isinstance(out, (int, float)) and out > 0:
+                iter_output_tokens = int(out)
+
+        if iter_output_tokens <= 0:
+            if _current_iter_stream_tokens > 0:
+                iter_output_tokens = _current_iter_stream_tokens
+            elif isinstance(assistant_chars, (int, float)) and assistant_chars > 0:
+                iter_output_tokens = max(1, int(assistant_chars / 3.8))
+
+        if iter_output_tokens > 0:
+            _turn_committed_tokens += iter_output_tokens
+        _current_iter_stream_tokens = 0
+
+        if ctx_l and isinstance(ctx_l, (int, float)) and ctx_l > 0:
+            _fallback_max_context = int(ctx_l)
 
     _emit_state()
 
 
 def _on_stream_start(*args: Any, **kwargs: Any) -> None:
-    global _stream_start_time, _stream_tokens_count
-    _stream_start_time = time.time()
-    _stream_tokens_count = 0
+    global _turn_active, _turn_start_time, _turn_committed_tokens, _current_iter_stream_tokens
+
     with _lock:
+        if not _turn_active:
+            _turn_active = True
+            _turn_start_time = time.monotonic()
+            _turn_committed_tokens = 0
+            _current_iter_stream_tokens = 0
+        elif _current_iter_stream_tokens > 0:
+            _turn_committed_tokens += _current_iter_stream_tokens
+            _current_iter_stream_tokens = 0
+
         model = kwargs.get("model")
         if model:
             _state["name"] = str(model).split("/")[-1].removesuffix(".gguf")
@@ -319,37 +512,36 @@ def _on_stream_start(*args: Any, **kwargs: Any) -> None:
 
 
 def _on_stream_delta(*args: Any, **kwargs: Any) -> None:
-    global _stream_tokens_count, _last_stream_emit
-    _stream_tokens_count += 1
-    now = time.time()
+    global _current_iter_stream_tokens, _last_stream_emit
 
-    if now - _last_stream_emit >= 0.25:
-        _last_stream_emit = now
-        elapsed = now - _stream_start_time
-        if elapsed > 0.1:
-            tok_s = round(_stream_tokens_count / elapsed, 1)
-            with _lock:
-                _state["status"] = "Generating"
-                if tok_s > 0.05:
-                    _state["tok_s"] = tok_s
-            _emit_state()
+    delta = kwargs.get("delta")
+    now = time.monotonic()
+    should_emit = False
+
+    with _lock:
+        if delta is None or delta != "":
+            _current_iter_stream_tokens += 1
+        _state["status"] = "Generating"
+
+        if now - _last_stream_emit >= 0.25:
+            _last_stream_emit = now
+            should_emit = True
+
+    if should_emit:
+        _emit_state()
 
 
 def _on_stream_end(*args: Any, **kwargs: Any) -> None:
-    global _stream_tokens_count
-    now = time.time()
-    elapsed = now - _stream_start_time
-    with _lock:
-        if elapsed > 0.1 and _stream_tokens_count > 0:
-            tok_s = round(_stream_tokens_count / elapsed, 1)
-            if tok_s > 0.05:
-                _state["tok_s"] = tok_s
-        _state["status"] = "Idle"
     _emit_state()
 
 
 def _on_post_llm_call(*args: Any, **kwargs: Any) -> None:
+    global _turn_active, _current_iter_stream_tokens
+    now = time.monotonic()
     with _lock:
+        _update_turn_tok_s_locked(now)
+        _turn_active = False
+        _current_iter_stream_tokens = 0
         model = kwargs.get("model")
         if model:
             _state["name"] = str(model).split("/")[-1].removesuffix(".gguf")
@@ -376,7 +568,12 @@ def _on_post_tool_call(tool_name: str = "", **kwargs: Any) -> None:
 
 
 def _on_session_end(*args: Any, **kwargs: Any) -> None:
+    global _turn_active, _current_iter_stream_tokens
+    now = time.monotonic()
     with _lock:
+        _update_turn_tok_s_locked(now)
+        _turn_active = False
+        _current_iter_stream_tokens = 0
         _state["status"] = "Idle"
     _emit_state()
 

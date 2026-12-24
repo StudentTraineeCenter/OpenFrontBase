@@ -13,7 +13,7 @@ The plugin captures real-time agent lifecycle events and metrics and streams the
 1. **LLM name:** Name of the currently active model (e.g., `spark-x2.5-4b-q8_0:latest`, `Hermes-3-Llama-3.1-8B`).
 2. **Status:** Real-time state (`Session started`, `Thinking`, `Generating`, `Calling tool`, `Tool executed`, `Idle`).
 3. **Tool calling:** Name of the tool currently being executed (e.g., `run_command`, `web_search`). Retains the last executed tool when idle.
-4. **Tokens per second:** Real-time token generation speed (`tok/s`), preserved after generation completes.
+4. **Tokens per second:** Average token generation speed (`tok/s`) across the entire agent turn (including thinking, intermediate API calls, tool execution, and final response generation), preserved after completion.
 5. **Memory usage:** Combined memory footprint of the agent process + local LLM runner (Ollama / llama-server / vLLM), formatted automatically in MB or GB (e.g., `7.85 GB`).
 6. **Context window:** Displayed in `used / max` format (e.g., `10.3K / 256K`).
 
@@ -80,7 +80,7 @@ Plugin zachytává v reálném čase události životního cyklu agenta a před�
 1. **LLM name:** Název aktivního modelu (např. `spark-x2.5-4b-q8_0:latest`, `Hermes-3-Llama-3.1-8B`).
 2. **Status:** Aktuální stav (`Session started`, `Thinking`, `Generating`, `Calling tool`, `Tool executed`, `Idle`).
 3. **Tool calling:** Název právě volaného nástroje (`run_command`, `web_search` atd.). Poslední volaný nástroj zůstává zobrazen i po dokončení.
-4. **Tokens per second:** Rychlost generování tokenů (`tok/s`), uchovaná i po dokončení odpovědi.
+4. **Tokens per second:** Průměrná rychlost generování tokenů (`tok/s`) za celou dobu práce agenta (včetně přemýšlení, mezikroků s nástroji i finální odpovědi), uchovaná i po dokončení.
 5. **Memory usage:** Sloučená paměťová stopa procesu agenta + lokálního LLM (Ollama / llama-server / vLLM), automaticky formátovaná v MB nebo GB (např. `7.85 GB`).
 6. **Context window:** Zobrazení ve formátu `využitý / maximální` (např. `10.3K / 256K`).
 
