@@ -85,7 +85,6 @@ Napájení modulu KY-040: `+` → **3.3 V**, `GND` → **GND**.
 1. **AW9523B nemá interní pull-up rezistory:** Všechny používané vstupy musí mít externí pull-up (což je u všech 6 použitých pinů splněno). Nepoužité piny (`PA0`, `PA4–PA7`, `PB0`, `PB4–PB7`) jsou v režimu `INPUT` a plavou, proto je firmware ignoruje.
 2. **Výchozí stav po zapnutí napájení:** AW9523B má po resetu registry směru `Config_Port0 (0x04)` a `Config_Port1 (0x05)` nastavené na `0x00` (všechny piny jako **výstupy**). Firmware musí ihned po startu zapsat `0xFF` do `0x12`, `0x13` (režim GPIO) a `0xFF` do `0x04`, `0x05` (všechny piny jako **vstupy**).
 3. **Napěťové úrovně:** Celý obvod (ESP32-S3, AW9523B, KY-040 i pull-upy) běží jednotně na **3.3 V**.
-4. **Diagnostický test:** Funkčnost celého zapojení byla ověřena samostatným testovacím sketchem [`firmware/test_io_expander/test_io_expander.ino`](../../firmware/test_io_expander/test_io_expander.ino) (I2C scan, ověření Chip ID `0x23`, klidové napětí 3.3 V na všech 6 pinech, stisk všech 4 tlačítek i otáčení enkodéru `+1` / `-1`).
 
 ---
 
@@ -170,4 +169,3 @@ KY-040 module power: `+` → **3.3 V**, `GND` → **GND**.
 1. **AW9523B has no internal pull-up resistors:** All active inputs require external pull-ups (provided on all 6 used pins). Unused pins (`PA0`, `PA4–PA7`, `PB0`, `PB4–PB7`) remain floating in `INPUT` mode and are ignored by firmware.
 2. **Power-up default state:** After reset, AW9523B defaults `Config_Port0 (0x04)` and `Config_Port1 (0x05)` to `0x00` (all pins configured as **outputs**). Firmware must immediately write `0xFF` to `0x12`, `0x13` (GPIO mode) and `0xFF` to `0x04`, `0x05` (all pins as **inputs**).
 3. **Voltage levels:** The entire circuit (ESP32-S3, AW9523B, KY-040, and pull-ups) operates uniformly at **3.3 V**.
-4. **Diagnostic test:** The entire circuit was verified using the standalone test sketch [`firmware/test_io_expander/test_io_expander.ino`](../../firmware/test_io_expander/test_io_expander.ino) (I2C scan, Chip ID `0x23` verification, 3.3 V idle state on all 6 pins, all 4 button presses, and `+1` / `-1` encoder rotation).
