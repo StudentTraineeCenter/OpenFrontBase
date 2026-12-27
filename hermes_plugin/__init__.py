@@ -24,14 +24,38 @@ try:
 except ImportError:
     psutil = None
 
-STATUS_FILES = [
-    os.path.join(tempfile.gettempdir(), "hermes_status.json"),
-    os.path.expanduser("~/.hermes/status.json"),
-    "/tmp/hermes_status.json"
-]
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _build_status_files() -> list[str]:
+    files: list[str] = []
+    env_file = os.environ.get("HERMES_STATUS_FILE", "").strip()
+    if env_file:
+        files.append(env_file)
+    files.append(os.path.join(tempfile.gettempdir(), "hermes_status.json"))
+    files.append(os.path.expanduser("~/.hermes/status.json"))
+    if sys.platform.startswith("win"):
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_appdata:
+            files.append(os.path.join(local_appdata, "hermes", "status.json"))
+    else:
+        files.append("/tmp/hermes_status.json")
+    # Deduplikace při zachování pořadí
+    seen: set[str] = set()
+    unique: list[str] = []
+    for path in files:
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm not in seen:
+            seen.add(norm)
+            unique.append(path)
+    return unique
+
+
+STATUS_FILES = _build_status_files()
 HTTP_ENDPOINT = "http://127.0.0.1:28888/"
 
 _lock = threading.Lock()
+_emit_lock = threading.Lock()
 _state: dict[str, Any] = {
     "active": True,
     "name": "Hermes Agent",
@@ -111,7 +135,7 @@ def _detect_lm_studio(preferred_model: Optional[str] = None) -> Tuple[Optional[s
     for endpoint in ["http://127.0.0.1:1234/api/v0/models", "http://localhost:1234/api/v0/models"]:
         try:
             req = urllib.request.Request(endpoint, headers={"User-Agent": "OpenFront/1.0"})
-            with urllib.request.urlopen(req, timeout=0.3) as resp:
+            with _NO_PROXY_OPENER.open(req, timeout=0.35) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 models = data.get("data", [])
                 if not isinstance(models, list):
@@ -165,7 +189,7 @@ def _detect_local_llm(preferred_model: Optional[str] = None) -> Tuple[int, Optio
     for endpoint in ["http://127.0.0.1:11434/api/ps", "http://localhost:11434/api/ps"]:
         try:
             req = urllib.request.Request(endpoint, headers={"User-Agent": "OpenFront/1.0"})
-            with urllib.request.urlopen(req, timeout=0.3) as resp:
+            with _NO_PROXY_OPENER.open(req, timeout=0.35) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 models = data.get("models", [])
                 if models:
@@ -247,7 +271,7 @@ def _detect_local_llm(preferred_model: Optional[str] = None) -> Tuple[int, Optio
                         headers={"Content-Type": "application/json", "User-Agent": "OpenFront/1.0"},
                         method="POST",
                     )
-                    with urllib.request.urlopen(req, timeout=0.3) as resp:
+                    with _NO_PROXY_OPENER.open(req, timeout=0.35) as resp:
                         info = json.loads(resp.read().decode("utf-8"))
                         params = str(info.get("parameters") or "")
                         m_num_ctx = re.search(r"num_ctx\s+(\d+)", params)
@@ -305,6 +329,30 @@ def _get_agent_process_memory_mb() -> int:
     return 0
 
 
+def _get_field(obj: Any, *names: str) -> Any:
+    """Bezpečně přečte pole ze slovníku i z objektu (např. OpenAI CompletionUsage)."""
+    if obj is None:
+        return None
+    for name in names:
+        if isinstance(obj, dict):
+            val = obj.get(name)
+        else:
+            val = getattr(obj, name, None)
+        if val is not None:
+            return val
+    return None
+
+
+def _estimate_tokens_from_text(text: str) -> int:
+    """Odhadne počet tokenů z textového fragmentu (min. 1 token pro neprázdný delta chunk)."""
+    if not text:
+        return 0
+    length = len(text)
+    if length <= 6:
+        return 1
+    return max(1, int(round(length / 4.0)))
+
+
 def _update_turn_tok_s_locked(now: float) -> None:
     """Aktualizuje tok/s za celou dobu aktuální práce agenta (od pre_llm_call po post_llm_call)."""
     if not _turn_active or _turn_start_time <= 0.0:
@@ -317,8 +365,35 @@ def _update_turn_tok_s_locked(now: float) -> None:
             _state["tok_s"] = tok_s
 
 
+def _write_status_file_safe(sfile: str, raw_json: str) -> None:
+    """Bezpečný zápis JSON souboru kompatibilní s Windows (řeší WinError 32 při souběžném čtení)."""
+    parent = os.path.dirname(sfile)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{sfile}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(raw_json)
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, sfile)
+                return
+            except PermissionError:
+                if attempt < 2:
+                    time.sleep(0.01)
+        # Fallback pro Windows, pokud jiný proces drží soubor otevřený během os.replace
+        with open(sfile, "w", encoding="utf-8") as f:
+            f.write(raw_json)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def _emit_state() -> None:
-    """Odešle aktuální stav do sdílených souborů i přes HTTP API."""
+    """Odešle aktuální stav přes HTTP API i do sdílených souborů."""
     global _discovered_llm_mem_mb, _runtime_max_context, _fallback_max_context, _cached_used_tokens
 
     with _lock:
@@ -343,31 +418,26 @@ def _emit_state() -> None:
 
     raw_json = json.dumps(payload)
 
-    # 1. Zápis do sdílených souborů
-    for sfile in STATUS_FILES:
+    with _emit_lock:
+        # 1. HTTP POST do C# OpenFrontBase.Agent (nejnižší latence, bez systémové proxy)
         try:
-            parent = os.path.dirname(sfile)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            tmp_path = sfile + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(raw_json)
-            os.replace(tmp_path, sfile)
+            req = urllib.request.Request(
+                HTTP_ENDPOINT,
+                data=raw_json.encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with _NO_PROXY_OPENER.open(req, timeout=0.25) as resp:
+                pass
         except Exception:
             pass
 
-    # 2. HTTP POST do C# OpenFrontBase.Agent
-    try:
-        req = urllib.request.Request(
-            HTTP_ENDPOINT,
-            data=raw_json.encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=0.08) as resp:
-            pass
-    except Exception:
-        pass
+        # 2. Zápis do sdílených souborů (fallback)
+        for sfile in STATUS_FILES:
+            try:
+                _write_status_file_safe(sfile, raw_json)
+            except Exception:
+                pass
 
 
 def _bg_loop() -> None:
@@ -376,6 +446,8 @@ def _bg_loop() -> None:
         try:
             with _lock:
                 cname = _state.get("name")
+                if _turn_active:
+                    _update_turn_tok_s_locked(time.monotonic())
             _detect_local_llm(preferred_model=cname)
             _emit_state()
             time.sleep(1.5)
@@ -432,11 +504,12 @@ def _on_pre_api_request(*args: Any, **kwargs: Any) -> None:
 
     tok = kwargs.get("approx_input_tokens")
     model = kwargs.get("model")
+    now = time.monotonic()
 
     with _lock:
         if not _turn_active:
             _turn_active = True
-            _turn_start_time = time.monotonic()
+            _turn_start_time = now
             _turn_committed_tokens = 0
             _current_iter_stream_tokens = 0
         elif _current_iter_stream_tokens > 0:
@@ -449,37 +522,62 @@ def _on_pre_api_request(*args: Any, **kwargs: Any) -> None:
         if model:
             _state["name"] = str(model).split("/")[-1].removesuffix(".gguf")
         _state["status"] = "Thinking"
+        _update_turn_tok_s_locked(now)
 
     _emit_state()
 
 
 def _on_post_api_request(*args: Any, **kwargs: Any) -> None:
-    global _turn_active, _turn_committed_tokens, _current_iter_stream_tokens
+    global _turn_active, _turn_start_time, _turn_committed_tokens, _current_iter_stream_tokens
     global _cached_used_tokens, _fallback_max_context
 
     usage = kwargs.get("usage")
     ctx_l = kwargs.get("context_length") or kwargs.get("max_context_length")
     assistant_chars = kwargs.get("assistant_content_chars")
+    reasoning_chars = kwargs.get("reasoning_chars") or kwargs.get("assistant_reasoning_chars")
     finish_reason = str(kwargs.get("finish_reason") or "").lower()
     tool_call_count = kwargs.get("assistant_tool_call_count")
+    api_duration = kwargs.get("api_duration")
     now = time.monotonic()
 
     with _lock:
+        if not _turn_active:
+            _turn_active = True
+            if isinstance(api_duration, (int, float)) and api_duration > 0:
+                _turn_start_time = now - float(api_duration)
+            else:
+                _turn_start_time = now - 0.5
+            _turn_committed_tokens = 0
+
         iter_output_tokens = 0
-        if isinstance(usage, dict):
-            tot = usage.get("total_tokens") or usage.get("prompt_tokens")
-            if tot and isinstance(tot, (int, float)) and tot > 0:
+        if usage is not None:
+            tot = _get_field(usage, "total_tokens", "prompt_tokens", "input_tokens")
+            if isinstance(tot, (int, float)) and tot > 0:
                 _cached_used_tokens = int(tot)
 
-            out = usage.get("completion_tokens") or usage.get("output_tokens")
-            if out and isinstance(out, (int, float)) and out > 0:
+            out = _get_field(usage, "completion_tokens", "output_tokens")
+            if isinstance(out, (int, float)) and out > 0:
                 iter_output_tokens = int(out)
+            else:
+                details = _get_field(usage, "completion_tokens_details", "output_tokens_details")
+                r_tok = _get_field(details, "reasoning_tokens")
+                if isinstance(r_tok, (int, float)) and r_tok > 0:
+                    iter_output_tokens = int(r_tok)
 
         if iter_output_tokens <= 0:
             if _current_iter_stream_tokens > 0:
                 iter_output_tokens = _current_iter_stream_tokens
-            elif isinstance(assistant_chars, (int, float)) and assistant_chars > 0:
-                iter_output_tokens = max(1, int(assistant_chars / 3.8))
+            else:
+                total_chars = 0
+                if isinstance(assistant_chars, (int, float)) and assistant_chars > 0:
+                    total_chars += int(assistant_chars)
+                if isinstance(reasoning_chars, (int, float)) and reasoning_chars > 0:
+                    total_chars += int(reasoning_chars)
+                if total_chars > 0:
+                    iter_output_tokens = max(1, int(total_chars / 3.8))
+                elif isinstance(tool_call_count, (int, float)) and tool_call_count > 0:
+                    # Lokální runner (LM Studio / Ollama) při volání nástrojů někdy nevrátí usage
+                    iter_output_tokens = max(1, int(tool_call_count) * 24)
 
         if iter_output_tokens > 0:
             _turn_committed_tokens += iter_output_tokens
@@ -520,16 +618,32 @@ def _on_stream_start(*args: Any, **kwargs: Any) -> None:
 
 
 def _on_stream_delta(*args: Any, **kwargs: Any) -> None:
+    global _turn_active, _turn_start_time, _turn_committed_tokens
     global _current_iter_stream_tokens, _last_stream_emit
 
     delta = kwargs.get("delta")
+    if delta is None:
+        delta = kwargs.get("text") or kwargs.get("chunk") or kwargs.get("reasoning") or kwargs.get("reasoning_delta")
+    kind = str(kwargs.get("kind") or "").lower()
     now = time.monotonic()
     should_emit = False
 
     with _lock:
-        if delta is None or delta != "":
+        if not _turn_active:
+            _turn_active = True
+            _turn_start_time = now
+            _turn_committed_tokens = 0
+            _current_iter_stream_tokens = 0
+
+        if isinstance(delta, str) and delta != "":
+            _current_iter_stream_tokens += _estimate_tokens_from_text(delta)
+        elif delta is None or kind in ("reasoning", "thinking", "tool_call", "tool"):
             _current_iter_stream_tokens += 1
-        _state["status"] = "Generating"
+
+        if kind in ("reasoning", "thinking"):
+            _state["status"] = "Thinking"
+        else:
+            _state["status"] = "Generating"
 
         if now - _last_stream_emit >= 0.25:
             _last_stream_emit = now
@@ -563,19 +677,23 @@ def _on_post_llm_call(*args: Any, **kwargs: Any) -> None:
 
 def _on_pre_tool_call(tool_name: str = "", args: Optional[dict[str, Any]] = None, **kwargs: Any) -> None:
     tname = tool_name or kwargs.get("tool_name") or ""
+    now = time.monotonic()
     with _lock:
         _state["status"] = "Calling tool"
         if tname and tname != "-":
             _state["tool"] = str(tname)
+        _update_turn_tok_s_locked(now)
     _emit_state()
 
 
 def _on_post_tool_call(tool_name: str = "", **kwargs: Any) -> None:
     tname = tool_name or kwargs.get("tool_name") or ""
+    now = time.monotonic()
     with _lock:
         _state["status"] = "Tool executed"
         if tname and tname != "-":
             _state["tool"] = str(tname)
+        _update_turn_tok_s_locked(now)
     _emit_state()
 
 

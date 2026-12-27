@@ -22,8 +22,12 @@ public static class HermesStatusReader {
         ContextWindow = "-"
     };
     private static DateTime _lastActiveTime = DateTime.MinValue;
+    private static DateTime _lastHttpUpdateUtc = DateTime.MinValue;
+    private static DateTime _lastFileWriteUtc = DateTime.MinValue;
     private static readonly object _lock = new();
-    private static readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromMilliseconds(500) };
+    private static readonly HttpClient _httpClient = new(new HttpClientHandler { UseProxy = false }) {
+        Timeout = TimeSpan.FromMilliseconds(500)
+    };
 
     static HermesStatusReader() {
         StartLocalHttpServer();
@@ -45,7 +49,7 @@ public static class HermesStatusReader {
                             string body = await reader.ReadToEndAsync();
                             var stats = JsonSerializer.Deserialize<AgentStats>(body);
                             if (stats != null) {
-                                MergeStats(stats);
+                                MergeStats(stats, fromHttp: true);
                             }
                             ctx.Response.StatusCode = 200;
                         }
@@ -68,12 +72,13 @@ public static class HermesStatusReader {
     }
 
     /// <summary>
-    /// CZ: Monitoruje lokální LLM (Ollama / llama-server) na pozadí a zjišťuje obsazenou RAM/VRAM.
+    /// CZ: Monitoruje lokální LLM (LM Studio / Ollama) na pozadí a zjišťuje model, kontext a obsazenou RAM/VRAM.
     /// </summary>
     private static void StartLocalLlmMonitor() {
         Task.Run(async () => {
             while (true) {
                 try {
+                    await CheckLocalLmStudioAsync();
                     await CheckLocalOllamaAsync();
                 }
                 catch {
@@ -82,6 +87,47 @@ public static class HermesStatusReader {
                 await Task.Delay(3000);
             }
         });
+    }
+
+    private static async Task CheckLocalLmStudioAsync() {
+        string[] endpoints = ["http://127.0.0.1:1234/api/v0/models", "http://localhost:1234/api/v0/models"];
+        foreach (var ep in endpoints) {
+            try {
+                var resp = await _httpClient.GetStringAsync(ep);
+                using var doc = JsonDocument.Parse(resp);
+                if (!doc.RootElement.TryGetProperty("data", out var models) || models.ValueKind != JsonValueKind.Array) {
+                    return;
+                }
+
+                foreach (var m in models.EnumerateArray()) {
+                    string state = m.TryGetProperty("state", out var st) ? st.GetString() ?? "" : "";
+                    if (!string.Equals(state, "loaded", StringComparison.OrdinalIgnoreCase)) {
+                        continue;
+                    }
+
+                    string modelName = m.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
+                    int loadedCtx = m.TryGetProperty("loaded_context_length", out var lc) && lc.ValueKind == JsonValueKind.Number ? lc.GetInt32() : 0;
+                    int maxCtx = m.TryGetProperty("max_context_length", out var mc) && mc.ValueKind == JsonValueKind.Number ? mc.GetInt32() : 0;
+                    int effectiveCtx = loadedCtx > 0 ? loadedCtx : maxCtx;
+
+                    lock (_lock) {
+                        if ((string.IsNullOrEmpty(_mergedStats.Name) || _mergedStats.Name == "-" || _mergedStats.Name == "Hermes Agent") && !string.IsNullOrEmpty(modelName)) {
+                            _mergedStats.Name = modelName;
+                        }
+                        if ((string.IsNullOrEmpty(_mergedStats.ContextWindow) || _mergedStats.ContextWindow == "-") && effectiveCtx > 0) {
+                            _mergedStats.ContextWindow = effectiveCtx >= 1024 && effectiveCtx % 1024 == 0
+                                ? $"0 / {effectiveCtx / 1024}K"
+                                : (effectiveCtx >= 1000 ? $"0 / {effectiveCtx / 1000}K" : $"0 / {effectiveCtx}");
+                        }
+                    }
+                    return;
+                }
+                return;
+            }
+            catch {
+                // LM Studio API neběží
+            }
+        }
     }
 
     private static async Task CheckLocalOllamaAsync() {
@@ -122,10 +168,14 @@ public static class HermesStatusReader {
     /// <summary>
     /// CZ: Bezpečně sloučí nově příchozí data se stávajícími. Prázdné hodnoty nepřemazávají stávající.
     /// </summary>
-    private static void MergeStats(AgentStats incoming) {
+    private static void MergeStats(AgentStats incoming, bool fromHttp = false) {
         if (incoming == null) return;
         lock (_lock) {
-            _lastActiveTime = DateTime.UtcNow;
+            DateTime nowUtc = DateTime.UtcNow;
+            _lastActiveTime = nowUtc;
+            if (fromHttp) {
+                _lastHttpUpdateUtc = nowUtc;
+            }
             _mergedStats.Active = incoming.Active;
 
             if (!string.IsNullOrWhiteSpace(incoming.Name) && incoming.Name != "-")
@@ -156,13 +206,19 @@ public static class HermesStatusReader {
     }
 
     public static AgentStats ReadStatus() {
-        // Zkontrolujeme sdílené soubory
+        // Zkontrolujeme sdílené soubory a vybereme nejnovější, který není starší než poslední HTTP update
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string[] possibleStatusFiles = [
             Environment.GetEnvironmentVariable("HERMES_STATUS_FILE") ?? string.Empty,
+            string.IsNullOrEmpty(localAppData) ? string.Empty : Path.Combine(localAppData, "hermes", "status.json"),
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".hermes", "status.json"),
             Path.Combine(Path.GetTempPath(), "hermes_status.json"),
             "/tmp/hermes_status.json"
         ];
+
+        string? newestPath = null;
+        DateTime newestWriteUtc = DateTime.MinValue;
+        DateTime nowUtc = DateTime.UtcNow;
 
         foreach (var path in possibleStatusFiles) {
             if (string.IsNullOrEmpty(path)) continue;
@@ -170,21 +226,40 @@ public static class HermesStatusReader {
             try {
                 if (File.Exists(path)) {
                     var lastWrite = File.GetLastWriteTimeUtc(path);
-                    if ((DateTime.UtcNow - lastWrite).TotalSeconds <= 60) {
-                        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        using var reader = new StreamReader(fs, Encoding.UTF8);
-                        string json = reader.ReadToEnd();
-
-                        var stats = JsonSerializer.Deserialize<AgentStats>(json);
-                        if (stats != null) {
-                            MergeStats(stats);
-                            break;
-                        }
+                    if ((nowUtc - lastWrite).TotalSeconds <= 60 && lastWrite > newestWriteUtc) {
+                        newestWriteUtc = lastWrite;
+                        newestPath = path;
                     }
                 }
             }
             catch {
-                // Ignorujeme chyby čtení ze souboru
+                // Ignorujeme chyby čtení metadat souboru
+            }
+        }
+
+        if (newestPath != null) {
+            bool shouldReadFile;
+            lock (_lock) {
+                shouldReadFile = newestWriteUtc > _lastFileWriteUtc && newestWriteUtc > _lastHttpUpdateUtc;
+            }
+
+            if (shouldReadFile) {
+                try {
+                    using var fs = new FileStream(newestPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    using var reader = new StreamReader(fs, Encoding.UTF8);
+                    string json = reader.ReadToEnd();
+
+                    var stats = JsonSerializer.Deserialize<AgentStats>(json);
+                    if (stats != null) {
+                        lock (_lock) {
+                            _lastFileWriteUtc = newestWriteUtc;
+                        }
+                        MergeStats(stats, fromHttp: false);
+                    }
+                }
+                catch {
+                    // Ignorujeme chyby čtení ze souboru
+                }
             }
         }
 

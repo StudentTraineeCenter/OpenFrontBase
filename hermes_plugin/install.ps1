@@ -1,13 +1,30 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $ScriptDir = $PSScriptRoot
-$TargetDir = Join-Path $env:LOCALAPPDATA "hermes\plugins\openfront"
+$PrimaryHome = if ($env:HERMES_HOME -and $env:HERMES_HOME.Trim() -ne "") {
+    $env:HERMES_HOME.Trim()
+} else {
+    Join-Path $env:LOCALAPPDATA "hermes"
+}
 
-Write-Host "Installing OpenFrontBase Hermes plugin to: $TargetDir"
-New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+$TargetDirs = @((Join-Path $PrimaryHome "plugins\openfront"))
 
-Copy-Item -Force -Path (Join-Path $ScriptDir "plugin.yaml") -Destination (Join-Path $TargetDir "plugin.yaml")
-Copy-Item -Force -Path (Join-Path $ScriptDir "__init__.py") -Destination (Join-Path $TargetDir "__init__.py")
+# Pokud existuje i starší/alternativní adresář ~/.hermes, aktualizuj ho také, aby nestínil novou verzi
+$UserHomeHermes = Join-Path $env:USERPROFILE ".hermes"
+if (Test-Path $UserHomeHermes) {
+    $AltTarget = Join-Path $UserHomeHermes "plugins\openfront"
+    if ($AltTarget -ne $TargetDirs[0]) {
+        $TargetDirs += $AltTarget
+    }
+}
+
+foreach ($TargetDir in $TargetDirs) {
+    Write-Host "Installing OpenFrontBase Hermes plugin to: $TargetDir"
+    New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+
+    Copy-Item -Force -Path (Join-Path $ScriptDir "plugin.yaml") -Destination (Join-Path $TargetDir "plugin.yaml")
+    Copy-Item -Force -Path (Join-Path $ScriptDir "__init__.py") -Destination (Join-Path $TargetDir "__init__.py")
+}
 
 Write-Host "Plugin files copied."
 
