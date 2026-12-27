@@ -64,7 +64,12 @@ Copy-Item hermes_plugin\plugin.yaml, hermes_plugin\__init__.py "$env:LOCALAPPDAT
    ```bash
    hermes plugins enable openfront
    ```
-3. Start or restart Hermes:
+3. For reasoning/thinking models (such as Gemma 4, Qwen 3, DeepSeek-R1) in LM Studio or Ollama, ensure `plugins.stream_reasoning_deltas: true` is set in Hermes `config.yaml` (done automatically by `install.sh` / `install.ps1`) so `tok/s` is reported during the thinking phase as well:
+   ```yaml
+   plugins:
+     stream_reasoning_deltas: true
+   ```
+4. Start or restart Hermes:
    ```bash
    hermes
    ```
@@ -131,7 +136,12 @@ Copy-Item hermes_plugin\plugin.yaml, hermes_plugin\__init__.py "$env:LOCALAPPDAT
    ```bash
    hermes plugins enable openfront
    ```
-3. Spuštění nebo restart Hermese:
+3. U reasoning/thinking modelů (např. Gemma 4, Qwen 3, DeepSeek-R1) v LM Studiu nebo Ollamě zajisti, aby bylo v Hermes `config.yaml` povoleno `plugins.stream_reasoning_deltas: true` (instalační skripty `install.sh` / `install.ps1` to nastaví automaticky), aby se `tok/s` zobrazovalo i po celou dobu přemýšlení:
+   ```yaml
+   plugins:
+     stream_reasoning_deltas: true
+   ```
+4. Spuštění nebo restart Hermese:
    ```bash
    hermes
    ```

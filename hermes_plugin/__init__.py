@@ -697,6 +697,22 @@ def _on_post_tool_call(tool_name: str = "", **kwargs: Any) -> None:
     _emit_state()
 
 
+def _on_interim_message(*args: Any, **kwargs: Any) -> None:
+    global _turn_active, _turn_start_time, _turn_committed_tokens, _current_iter_stream_tokens
+    text = kwargs.get("text") or kwargs.get("content") or ""
+    now = time.monotonic()
+    with _lock:
+        if not _turn_active:
+            _turn_active = True
+            _turn_start_time = now
+            _turn_committed_tokens = 0
+            _current_iter_stream_tokens = 0
+        if isinstance(text, str) and text and _current_iter_stream_tokens == 0:
+            _turn_committed_tokens += _estimate_tokens_from_text(text)
+        _update_turn_tok_s_locked(now)
+    _emit_state()
+
+
 def _on_session_end(*args: Any, **kwargs: Any) -> None:
     global _turn_active, _current_iter_stream_tokens
     now = time.monotonic()
@@ -722,6 +738,10 @@ def register(ctx: Any) -> None:
     ctx.register_hook("on_stream_start", _on_stream_start)
     ctx.register_hook("on_stream_delta", _on_stream_delta)
     ctx.register_hook("on_stream_end", _on_stream_end)
+    try:
+        ctx.register_hook("on_interim_message", _on_interim_message)
+    except Exception:
+        pass
     ctx.register_hook("on_session_end", _on_session_end)
 
     # Počáteční zjištění lokálního modelu a jeho paměti
