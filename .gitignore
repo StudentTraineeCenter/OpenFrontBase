@@ -15,6 +15,7 @@ build/
 .DS_Store
 Thumbs.db
 .zed/
+*.eez-project-ui-state
 
 # Custom wallpaper picture (ignore personal images and generated data)
 firmware/openfrontbase_firmware/src/picture/*.png
